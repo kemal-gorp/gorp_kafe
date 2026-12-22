@@ -1,0 +1,1139 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <base href="/builds/__GAME_CODE__/">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+  <title>GORP Kafe</title>
+  <meta property="og:title" content="GORP Kafe">
+  <meta property="og:description" content="Sayı bloklarını eşleştir, zincirleme X2 kombolarıyla rekor kır!">
+  <link rel="icon" type="image/png" href="favicon.png?v=__BUILD_STAMP__">
+  <link rel="apple-touch-icon" href="icons/Icon-192.png?v=__BUILD_STAMP__">
+  <style>
+    html, body {
+      position: fixed;
+      inset: 0;
+      margin: 0;
+      background: #0B1021;
+      overflow: hidden;
+      user-select: none;
+      font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
+    }
+    #x2-loader {
+      position: fixed;
+      inset: 0;
+      z-index: 99998;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background: radial-gradient(circle at 50% 35%, #162244 0%, #0B1021 72%);
+      color: #FDE047;
+      transition: opacity 0.24s ease;
+    }
+    #x2-bar-wrap {
+      width: 190px;
+      height: 6px;
+      margin-top: 14px;
+      border-radius: 99px;
+      background: rgba(148, 163, 184, 0.22);
+      overflow: hidden;
+    }
+    #x2-bar-fill {
+      width: 8%;
+      height: 100%;
+      border-radius: 99px;
+      background: linear-gradient(90deg, #38BDF8, #10B981, #FACC15);
+      transition: width 0.18s ease;
+    }
+  </style>
+</head>
+<body>
+  <div id="x2-loader">
+    <div style="font-size:28px;font-weight:900;letter-spacing:0.8px;">GORP Kafe</div>
+    <div id="loader-sub" style="font-size:13px;color:#E2E8F0;margin-top:8px;">Oyun motoru hazırlanıyor...</div>
+    <div id="x2-bar-wrap"><div id="x2-bar-fill"></div></div>
+  </div>
+
+  <script>
+    window.__BUILD_V = "__BUILD_STAMP__";
+    window.__GAME_CODE = "__GAME_CODE__";
+    window.__BASE_PATH = "/builds/" + window.__GAME_CODE + "/";
+    window.__CHUNK_MAP = __EMBEDDED_MAP_JSON__;
+    window.__CHUNK_CACHE = {};
+    window.__origFetch = window.fetch.bind(window);
+    window.__loaderRemoved = false;
+
+    window.__setLoaderMsg = function(t, pct) {
+      var s = document.getElementById("loader-sub");
+      if (s) s.innerText = t;
+      if (typeof pct === "number") {
+        var b = document.getElementById("x2-bar-fill");
+        if (b) b.style.width = Math.max(5, Math.min(100, pct)) + "%";
+      }
+    };
+
+    window.__removeLoader = function() {
+      if (window.__loaderRemoved) return;
+      window.__loaderRemoved = true;
+      window.__setLoaderMsg("Hazır! (%100)", 100);
+      var e = document.getElementById("x2-loader");
+      if (e) {
+        e.style.opacity = "0";
+        e.style.pointerEvents = "none";
+        setTimeout(function() {
+          if (e.parentNode) e.parentNode.removeChild(e);
+        }, 260);
+      }
+    };
+
+    // Flutter ilk kareyi cizdigi anda yukleme ekranini otomatik kaldir
+    window.addEventListener("flutter-first-frame", function() {
+      window.__removeLoader();
+    });
+
+    window.addEventListener("error", function(ev) {
+      if (!window.__loaderRemoved && ev && ev.message) {
+        window.__setLoaderMsg("Başlatma hatası: " + ev.message);
+      }
+    });
+
+    if (typeof WebAssembly !== "undefined") {
+      var oc = WebAssembly.compile.bind(WebAssembly);
+      var oi = WebAssembly.instantiate.bind(WebAssembly);
+      WebAssembly.compileStreaming = async function(s) {
+        var r = await s;
+        return await oc(await r.arrayBuffer());
+      };
+      WebAssembly.instantiateStreaming = async function(s, im) {
+        var r = await s;
+        return await oi(await r.arrayBuffer(), im);
+      };
+    }
+
+    window.__downloadChunkedBytes = async function(rk, lb, ps, pe) {
+      if (window.__CHUNK_CACHE[rk]) return window.__CHUNK_CACHE[rk].slice(0);
+      var ls = window.__CHUNK_MAP[rk];
+      if (!ls) throw new Error("Eksik kaynak: " + rk);
+      var rs = new Array(ls.length), dn = 0, cr = 0;
+      async function wk() {
+        while (cr < ls.length) {
+          var i = cr++;
+          var r = await window.__origFetch(window.__BASE_PATH + ls[i] + "?v=" + window.__BUILD_V, { cache: "force-cache" });
+          if (!r.ok) throw new Error(ls[i] + " HTTP " + r.status);
+          rs[i] = new Uint8Array(await r.arrayBuffer());
+          dn++;
+          if (pe > ps) {
+            var pct = Math.round(ps + ((pe - ps) * dn) / ls.length);
+            window.__setLoaderMsg(lb + "... (%" + pct + ")", pct);
+          }
+        }
+      }
+      var ws = [];
+      for (var w = 0; w < Math.min(6, ls.length); w++) ws.push(wk());
+      await Promise.all(ws);
+      var ln = 0;
+      for (var i = 0; i < rs.length; i++) ln += rs[i].byteLength;
+      var m = new Uint8Array(ln), of = 0;
+      for (var j = 0; j < rs.length; j++) {
+        m.set(rs[j], of);
+        of += rs[j].byteLength;
+      }
+      window.__CHUNK_CACHE[rk] = m.buffer;
+      return m.buffer.slice(0);
+    };
+
+    window.fetch = async function(inp, init) {
+      var u = (typeof inp === "string") ? inp : (inp && inp.url ? inp.url : String(inp));
+      if (u.indexOf("fonts.gstatic.com") !== -1) {
+        try {
+          var fr = await window.__origFetch(inp, init);
+          if (fr && fr.ok) return fr;
+        } catch (_) {}
+        if (window.__CHUNK_MAP["assets/assets/fonts/Roboto-Regular.ttf"]) {
+          var fb = await window.__downloadChunkedBytes("assets/assets/fonts/Roboto-Regular.ttf", "Font", 0, 0);
+          return new Response(fb, { status: 200, headers: { "Content-Type": "font/ttf" } });
+        }
+      }
+      var pn = u.split("?")[0];
+      try { pn = new URL(u, document.baseURI).pathname; } catch (_) {}
+      var ks = Object.keys(window.__CHUNK_MAP).sort(function(a, b) { return b.length - a.length; });
+      for (var k = 0; k < ks.length; k++) {
+        var key = ks[k];
+        if (key !== "main.dart.js" && (pn.endsWith("/" + key) || pn === key)) {
+          var iw = key.endsWith(".wasm");
+          var bf = await window.__downloadChunkedBytes(key, iw ? "3B Motor" : "Kaynak", iw ? 60 : 0, iw ? 95 : 0);
+          if (iw) window.__setLoaderMsg("Sahne başlatılıyor... (%98)", 98);
+          var ct = iw ? "application/wasm" : (key.endsWith(".ttf") || key.endsWith(".otf") ? "font/ttf" : "application/octet-stream");
+          return new Response(bf, { status: 200, headers: { "Content-Type": ct } });
+        }
+      }
+      return window.__origFetch(inp, init);
+    };
+  </script>
+
+  <script id="official-boot-src" type="text/plain">__OFFICIAL_BOOTSTRAP_JS__</script>
+  <script>
+    (async function() {
+      try {
+        var mb = await window.__downloadChunkedBytes("main.dart.js", "GORP Kafe indiriliyor", 10, 58);
+        var mc = new TextDecoder("utf-8").decode(new Uint8Array(mb));
+        var bc = document.getElementById("official-boot-src").textContent;
+        var oce = document.createElement.bind(document);
+        var nsd = Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, "src");
+
+        document.createElement = function(tn, op) {
+          var el = oce(tn, op);
+          if (String(tn).toLowerCase() === "script") {
+            Object.defineProperty(el, "src", {
+              set: function(v) {
+                if (String(v).indexOf("main.dart.js") !== -1) {
+                  el.type = "text/javascript";
+                  el.text = mc;
+                  setTimeout(function() { el.dispatchEvent(new Event("load")); }, 0);
+                } else if (nsd && nsd.set) {
+                  nsd.set.call(el, v);
+                } else {
+                  el.setAttribute("src", String(v));
+                }
+              },
+              get: function() {
+                return (nsd && nsd.get) ? nsd.get.call(el) : (el.getAttribute("src") || "");
+              },
+              configurable: true
+            });
+          }
+          return el;
+        };
+
+        var bs = oce("script");
+        bs.type = "text/javascript";
+        bs.text = bc;
+        (document.head || document.documentElement).appendChild(bs);
+
+        // Ek guvenlik: flutter-view DOM'a yerlestikten sonra perde hala aciksa otomatik kapat
+        var ticks = 0;
+        var guard = setInterval(function() {
+          if (window.__loaderRemoved) {
+            clearInterval(guard);
+            return;
+          }
+          var fv = document.querySelector("flutter-view, flt-glass-pane");
+          if (fv) {
+            ticks++;
+            if (ticks >= 5) {
+              clearInterval(guard);
+              window.__removeLoader();
+            }
+          }
+        }, 250);
+      } catch (err) {
+        window.__setLoaderMsg("Yükleme hatası: " + (err && err.message ? err.message : String(err)));
+      }
+    })();
+  </script>
+  <script id="gorp-x2-audio-engine">
+    (function() {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      var actx = null, comp = null, sfxBus = null, bgmBus = null, noiseBuf = null;
+      var MODE_KEY = "gorp_x2_audio_mode";
+      var savedMode = 0;
+      try {
+        var rawM = parseInt(localStorage.getItem(MODE_KEY), 10);
+        if (rawM === 0 || rawM === 1 || rawM === 2) savedMode = rawM;
+      } catch (_) {}
+
+      var soundOn = (savedMode !== 2);
+      var musicOn = (savedMode === 0);
+      var bgmTimer = 0, stepIdx = 0, nextStepTime = 0;
+      var STEP_SEC = (60 / 104) / 2;
+
+      var BARS = [
+        { bass: 73.42, pad: [146.83, 174.61, 220.00, 329.63], arp: [293.66, 349.23, 440.00, 523.25, 659.25, 440.00, 349.23, 329.63] },
+        { bass: 58.27, pad: [116.54, 174.61, 220.00, 293.66], arp: [293.66, 349.23, 440.00, 587.33, 698.46, 523.25, 440.00, 349.23] },
+        { bass: 87.31, pad: [130.81, 164.81, 220.00, 261.63], arp: [261.63, 329.63, 392.00, 440.00, 523.25, 392.00, 329.63, 261.63] },
+        { bass: 65.41, pad: [130.81, 196.00, 246.94, 293.66], arp: [329.63, 392.00, 493.88, 587.33, 783.99, 587.33, 493.88, 392.00] }
+      ];
+      var MERGE_SCALE = [
+        261.63, 293.66, 329.63, 392.00, 440.00, 493.88,
+        523.25, 587.33, 659.25, 783.99, 880.00, 987.77,
+        1046.50, 1174.66, 1318.51, 1567.98, 1760.00, 2093.00
+      ];
+
+      function ensureCtx() {
+        if (!AC) return null;
+        if (!actx) {
+          actx = new AC();
+          comp = actx.createDynamicsCompressor();
+          comp.threshold.value = -12;
+          comp.knee.value = 16;
+          comp.ratio.value = 3.5;
+          comp.attack.value = 0.004;
+          comp.release.value = 0.20;
+          comp.connect(actx.destination);
+
+          sfxBus = actx.createGain();
+          sfxBus.gain.value = soundOn ? 0.88 : 0.0001;
+          sfxBus.connect(comp);
+
+          bgmBus = actx.createGain();
+          bgmBus.gain.value = (musicOn && document.visibilityState !== "hidden") ? 0.34 : 0.0001;
+          bgmBus.connect(comp);
+
+          var len = Math.floor(actx.sampleRate * 0.25);
+          noiseBuf = actx.createBuffer(1, len, actx.sampleRate);
+          var ch = noiseBuf.getChannelData(0);
+          for (var i = 0; i < len; i++) ch[i] = Math.random() * 2 - 1;
+        }
+        if (actx.state === "suspended" && document.visibilityState !== "hidden") {
+          actx.resume().catch(function() {});
+        }
+        return actx;
+      }
+
+      function schedPad(c, freqs, t0, dur) {
+        for (var i = 0; i < freqs.length; i++) {
+          var o = c.createOscillator(), flt = c.createBiquadFilter(), g = c.createGain();
+          o.type = (i % 2 === 0) ? "triangle" : "sine";
+          o.frequency.setValueAtTime(freqs[i] * (i % 2 === 0 ? 1.002 : 0.998), t0);
+          flt.type = "lowpass";
+          flt.frequency.setValueAtTime(640, t0);
+          g.gain.setValueAtTime(0.0005, t0);
+          g.gain.linearRampToValueAtTime(0.055, t0 + 0.32);
+          g.gain.setValueAtTime(0.048, t0 + dur - 0.35);
+          g.gain.exponentialRampToValueAtTime(0.0006, t0 + dur);
+          o.connect(flt); flt.connect(g); g.connect(bgmBus);
+          o.start(t0); o.stop(t0 + dur + 0.04);
+        }
+      }
+
+      function schedBass(c, freq, t0) {
+        var o1 = c.createOscillator(), o2 = c.createOscillator(), flt = c.createBiquadFilter(), g = c.createGain();
+        o1.type = "sawtooth"; o1.frequency.setValueAtTime(freq, t0);
+        o2.type = "sine"; o2.frequency.setValueAtTime(freq, t0);
+        flt.type = "lowpass";
+        flt.frequency.setValueAtTime(370, t0);
+        flt.frequency.exponentialRampToValueAtTime(115, t0 + 0.23);
+        g.gain.setValueAtTime(0.001, t0);
+        g.gain.linearRampToValueAtTime(0.16, t0 + 0.012);
+        g.gain.exponentialRampToValueAtTime(0.0008, t0 + 0.25);
+        o1.connect(flt); flt.connect(g); o2.connect(g); g.connect(bgmBus);
+        o1.start(t0); o2.start(t0);
+        o1.stop(t0 + 0.27); o2.stop(t0 + 0.27);
+      }
+
+      function schedPluck(c, freq, t0, gainVal) {
+        var o = c.createOscillator(), flt = c.createBiquadFilter(), g = c.createGain();
+        o.type = "triangle";
+        o.frequency.setValueAtTime(freq, t0);
+        flt.type = "lowpass";
+        flt.frequency.setValueAtTime(1750, t0);
+        flt.frequency.exponentialRampToValueAtTime(460, t0 + 0.21);
+        g.gain.setValueAtTime(0.0008, t0);
+        g.gain.linearRampToValueAtTime(gainVal, t0 + 0.007);
+        g.gain.exponentialRampToValueAtTime(0.0007, t0 + 0.23);
+        o.connect(flt); flt.connect(g); g.connect(bgmBus);
+        o.start(t0); o.stop(t0 + 0.25);
+      }
+
+      function schedHat(c, t0) {
+        if (!noiseBuf) return;
+        var src = c.createBufferSource(), flt = c.createBiquadFilter(), g = c.createGain();
+        src.buffer = noiseBuf;
+        flt.type = "highpass";
+        flt.frequency.setValueAtTime(6800, t0);
+        g.gain.setValueAtTime(0.0006, t0);
+        g.gain.linearRampToValueAtTime(0.026, t0 + 0.003);
+        g.gain.exponentialRampToValueAtTime(0.0006, t0 + 0.032);
+        src.connect(flt); flt.connect(g); g.connect(bgmBus);
+        src.start(t0); src.stop(t0 + 0.04);
+      }
+
+      function pumpBgm() {
+        if (!musicOn || !actx || actx.state !== "running" || document.visibilityState === "hidden") return;
+        var horizon = actx.currentTime + 0.22;
+        if (nextStepTime < actx.currentTime) nextStepTime = actx.currentTime + 0.03;
+        while (nextStepTime < horizon) {
+          var bar = BARS[Math.floor(stepIdx / 8) % BARS.length];
+          var sub = stepIdx % 8;
+          if (sub === 0) schedPad(actx, bar.pad, nextStepTime, STEP_SEC * 8);
+          if (sub === 0 || sub === 3 || sub === 4 || sub === 6) schedBass(actx, bar.bass, nextStepTime);
+          if (sub !== 3 && sub !== 7) {
+            var nf = bar.arp[sub];
+            schedPluck(actx, nf, nextStepTime, 0.072);
+            schedPluck(actx, nf * 2, nextStepTime + STEP_SEC * 0.75, 0.024);
+          }
+          if (sub % 2 === 1) schedHat(actx, nextStepTime);
+          nextStepTime += STEP_SEC;
+          stepIdx = (stepIdx + 1) % 32;
+        }
+      }
+
+      function startBgmLoop() {
+        var c = ensureCtx();
+        if (!c || !musicOn) return;
+        if (bgmBus) bgmBus.gain.setTargetAtTime(0.34, c.currentTime, 0.08);
+        if (!bgmTimer) {
+          nextStepTime = c.currentTime + 0.04;
+          bgmTimer = setInterval(pumpBgm, 85);
+        }
+      }
+
+      function stopBgmLoop() {
+        if (bgmTimer) { clearInterval(bgmTimer); bgmTimer = 0; }
+        if (actx && bgmBus) {
+          bgmBus.gain.setTargetAtTime(0.0001, actx.currentTime, 0.05);
+        }
+      }
+
+      // Neon Kombo & Seviye Parilti Katmani
+      var fxCanvas = null, fxCtx = null, fxRaf = 0, sparks = [];
+      function spawnNeonSparks(count, palette) {
+        if (!fxCanvas) {
+          fxCanvas = document.createElement("canvas");
+          fxCanvas.style.cssText = "position:fixed;inset:0;width:100vw;height:100vh;pointer-events:none;z-index:99990;";
+          (document.body || document.documentElement).appendChild(fxCanvas);
+          fxCtx = fxCanvas.getContext("2d");
+          var rsz = function() {
+            var dpr = Math.min(2, window.devicePixelRatio || 1);
+            fxCanvas.width = Math.floor(window.innerWidth * dpr);
+            fxCanvas.height = Math.floor(window.innerHeight * dpr);
+            fxCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          };
+          rsz();
+          window.addEventListener("resize", rsz);
+        }
+        var cx = window.innerWidth * 0.5, cy = window.innerHeight * 0.42;
+        for (var i = 0; i < count; i++) {
+          var a = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.45;
+          var sp = 1.8 + Math.random() * 4.2;
+          sparks.push({
+            x: cx + (Math.random() - 0.5) * 90,
+            y: cy + (Math.random() - 0.5) * 70,
+            vx: Math.cos(a) * sp,
+            vy: Math.sin(a) * sp - 1.1,
+            r: 3.2 + Math.random() * 4.2,
+            life: 1.0,
+            decay: 0.022 + Math.random() * 0.012,
+            col: palette[i % palette.length]
+          });
+        }
+        if (!fxRaf) {
+          var loop = function() {
+            fxCtx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+            for (var s = sparks.length - 1; s >= 0; s--) {
+              var p = sparks[s];
+              p.x += p.vx; p.y += p.vy; p.vy += 0.06; p.life -= p.decay;
+              if (p.life <= 0) { sparks.splice(s, 1); continue; }
+              fxCtx.save();
+              fxCtx.globalAlpha = Math.max(0, p.life);
+              fxCtx.fillStyle = p.col;
+              fxCtx.beginPath();
+              fxCtx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+              fxCtx.fill();
+              fxCtx.restore();
+            }
+            if (sparks.length > 0) fxRaf = requestAnimationFrame(loop);
+            else fxRaf = 0;
+          };
+          fxRaf = requestAnimationFrame(loop);
+        }
+      }
+
+      function playTone(f1, f2, dur, type, gainVal, delaySec) {
+        var c = ensureCtx();
+        if (!c || !soundOn) return;
+        var t0 = c.currentTime + (delaySec || 0);
+        var o = c.createOscillator(), g = c.createGain();
+        o.type = type || "sine";
+        o.frequency.setValueAtTime(Math.max(30, f1), t0);
+        if (f2 && f2 !== f1) o.frequency.exponentialRampToValueAtTime(Math.max(30, f2), t0 + dur);
+        g.gain.setValueAtTime(0.0008, t0);
+        g.gain.linearRampToValueAtTime(gainVal || 0.18, t0 + 0.006);
+        g.gain.exponentialRampToValueAtTime(0.0007, t0 + dur);
+        o.connect(g); g.connect(sfxBus);
+        o.start(t0); o.stop(t0 + dur + 0.02);
+      }
+
+      window.__gorpX2GetMode = function() {
+        return savedMode;
+      };
+
+      window.__gorpX2Unlock = function() {
+        var c = ensureCtx();
+        if (c && musicOn) startBgmLoop();
+      };
+
+      window.__gorpX2SetAudio = function(sOn, mOn) {
+        soundOn = !!sOn;
+        musicOn = !!mOn;
+        savedMode = !soundOn ? 2 : (musicOn ? 0 : 1);
+        try { localStorage.setItem(MODE_KEY, String(savedMode)); } catch (_) {}
+        var c = ensureCtx();
+        if (c && sfxBus) {
+          sfxBus.gain.setTargetAtTime(soundOn ? 0.88 : 0.0001, c.currentTime, 0.03);
+        }
+        if (musicOn) startBgmLoop();
+        else stopBgmLoop();
+      };
+
+      window.__gorpX2Sfx = function(kind, val, chain) {
+        var c = ensureCtx();
+        if (c && musicOn && !bgmTimer) startBgmLoop();
+        if (!c || !soundOn) return;
+
+        var v = Math.max(0, Number(val) || 0);
+        var ch = Math.max(1, Number(chain) || 1);
+        var tier = v > 1 ? Math.max(0, Math.round(Math.log2(v)) - 1) : 0;
+
+        if (kind === "shoot") {
+          playTone(185 + tier * 12, 520 + tier * 24, 0.085, "sine", 0.17, 0);
+          playTone(260 + tier * 14, 680 + tier * 26, 0.070, "triangle", 0.08, 0.01);
+        } else if (kind === "merge") {
+          var idx = Math.min(MERGE_SCALE.length - 1, tier + (ch - 1) * 2);
+          var f = MERGE_SCALE[idx];
+          playTone(f * 1.015, f, 0.19, "sine", 0.24, 0);
+          playTone(f * 2.0, f * 2.0, 0.15, "triangle", 0.09, 0.008);
+          if (ch >= 2 || v >= 128) {
+            playTone(115, 48, 0.14, "sine", 0.20, 0);
+            playTone(f * 1.25, f * 1.25, 0.20, "sine", 0.15, 0.04);
+            playTone(f * 1.50, f * 1.50, 0.24, "triangle", 0.13, 0.08);
+            spawnNeonSparks(ch >= 3 ? 18 : 10, ["#38BDF8", "#A855F7", "#FACC15", "#EC4899"]);
+          }
+          if (ch >= 3 || v >= 512) {
+            playTone(f * 2.0, f * 2.0, 0.30, "sine", 0.14, 0.12);
+          }
+        } else if (kind === "smash") {
+          playTone(480, 62, 0.24, "sawtooth", 0.20, 0);
+          playTone(190, 46, 0.22, "sine", 0.24, 0);
+          if (noiseBuf) {
+            var ns = c.createBufferSource(), nf = c.createBiquadFilter(), ng = c.createGain();
+            ns.buffer = noiseBuf;
+            nf.type = "bandpass"; nf.frequency.value = 1400;
+            ng.gain.setValueAtTime(0.22, c.currentTime);
+            ng.gain.exponentialRampToValueAtTime(0.001, c.currentTime + 0.16);
+            ns.connect(nf); nf.connect(ng); ng.connect(sfxBus);
+            ns.start(c.currentTime); ns.stop(c.currentTime + 0.17);
+          }
+        } else if (kind === "swap") {
+          playTone(340, 720, 0.12, "sine", 0.17, 0);
+          playTone(720, 360, 0.12, "triangle", 0.12, 0.03);
+        } else if (kind === "reward") {
+          var rNotes = [1046.50, 1318.51, 1567.98, 2093.00];
+          for (var r = 0; r < rNotes.length; r++) {
+            playTone(rNotes[r], rNotes[r], 0.24, "sine", 0.16, r * 0.055);
+          }
+          spawnNeonSparks(16, ["#FACC15", "#EC4899", "#A855F7", "#FFFFFF"]);
+        } else if (kind === "level_up") {
+          var lNotes = [523.25, 659.25, 783.99, 1046.50, 1318.51, 1567.98];
+          for (var l = 0; l < lNotes.length; l++) {
+            playTone(lNotes[l], lNotes[l], 0.36, l < 3 ? "triangle" : "sine", 0.18, l * 0.065);
+          }
+          spawnNeonSparks(26, ["#38BDF8", "#10B981", "#FACC15", "#EC4899", "#FFFFFF"]);
+        } else {
+          playTone(540, 820, 0.06, "sine", 0.14, 0);
+        }
+      };
+
+      ["pointerdown", "touchstart", "keydown"].forEach(function(ev) {
+        window.addEventListener(ev, function() {
+          window.__gorpX2Unlock();
+        }, { passive: true });
+      });
+
+      document.addEventListener("visibilitychange", function() {
+        if (document.visibilityState === "hidden") {
+          stopBgmLoop();
+        } else if (musicOn && actx) {
+          startBgmLoop();
+        }
+      });
+    })();
+  </script>
+  <script id="gorp-x2-cloud-engine">
+    (function() {
+      var API_BASE = "https://games.gorp.com.tr/api/v1";
+      var API_KEY  = "gorp_live_GKF7mP4vR9wQ2xL8tY5nC3jF6bD1sA0e";
+      var SIGN_KEY = "gx28N4pR7tV1xZ5cB9fH2jL6mQ0sW3yA7eG1iK5oP9rT2vY6zC0dF4hJ8lN3qM5w";
+
+      function netFetch(url, opts) {
+        var fn = window.__origFetch || window.fetch.bind(window);
+        return fn(url, opts);
+      }
+
+      function readCookie(name) {
+        var m = document.cookie.match(new RegExp("(^| )" + name + "=([^;]+)"));
+        return m ? decodeURIComponent(m[2]) : "";
+      }
+
+      function writePermanentToken(key, val) {
+        try { localStorage.setItem(key, val); } catch (_) {}
+        try {
+          document.cookie = key + "=" + encodeURIComponent(val) + "; path=/; max-age=31536000; SameSite=Lax";
+        } catch (_) {}
+      }
+
+      function clearAllPasskeyTokens() {
+        ["apple", "google", "facebook", "instagram"].forEach(function(p) {
+          try { localStorage.removeItem("gorp_x2_pk_cred_" + p); } catch (_) {}
+          try { document.cookie = "gorp_x2_pk_cred_" + p + "=; path=/; max-age=0"; } catch (_) {}
+        });
+      }
+
+      function bytesToHex(buf) {
+        var arr = new Uint8Array(buf), out = "";
+        for (var i = 0; i < arr.length; i++) {
+          out += ("00" + arr[i].toString(16)).slice(-2);
+        }
+        return out;
+      }
+
+      function bytesToB64Url(bytes) {
+        var bin = "";
+        for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+      }
+
+      function canonNick(raw) {
+        var s = String(raw || "").trim();
+        var tr = {
+          "İ":"i","I":"i","ı":"i","Ğ":"g","ğ":"g","Ü":"u","ü":"u",
+          "Ş":"s","ş":"s","Ö":"o","ö":"o","Ç":"c","ç":"c"
+        };
+        for (var k in tr) s = s.split(k).join(tr[k]);
+        return s.toLowerCase().replace(/\s+/g, "_");
+      }
+
+      async function sha256Hex(text) {
+        var data = new TextEncoder().encode(String(text));
+        var digest = await window.crypto.subtle.digest("SHA-256", data);
+        return bytesToHex(digest);
+      }
+
+      async function hmacSha256Hex(message, secret) {
+        var enc = new TextEncoder();
+        var key = await window.crypto.subtle.importKey(
+          "raw",
+          enc.encode(secret),
+          { name: "HMAC", hash: "SHA-256" },
+          false,
+          ["sign"]
+        );
+        var sig = await window.crypto.subtle.sign("HMAC", key, enc.encode(message));
+        return bytesToHex(sig);
+      }
+
+      async function computeLegacyGame3Uuid(credId) {
+        try {
+          if (!window.crypto || !window.crypto.subtle) return "";
+          var hex = await sha256Hex("GORP-PASSKEY-V1|3|" + credId);
+          return hex.substring(0, 8) + "-" + hex.substring(8, 12) + "-4" +
+                 hex.substring(13, 16) + "-9" + hex.substring(17, 20) + "-" +
+                 hex.substring(20, 32);
+        } catch (_) {
+          return "";
+        }
+      }
+
+      function readExistingDeviceToken(provider) {
+        var k = "gorp_x2_dev_tok_" + provider;
+        try { return localStorage.getItem(k) || readCookie(k) || ""; } catch (_) { return ""; }
+      }
+
+      function getOrCreateDeviceToken(provider) {
+        var k = "gorp_x2_dev_tok_" + provider;
+        var ex = readExistingDeviceToken(provider);
+        if (ex && ex.length >= 12) return ex;
+        var rnd = new Uint8Array(18);
+        if (window.crypto && crypto.getRandomValues) {
+          crypto.getRandomValues(rnd);
+        } else {
+          for (var i = 0; i < rnd.length; i++) rnd[i] = Math.floor(Math.random() * 256);
+        }
+        var tok = "DEV-" + bytesToB64Url(rnd);
+        writePermanentToken(k, tok);
+        return tok;
+      }
+
+      async function sendKvkkRecord(playerUuid, provider) {
+        if (!playerUuid) return;
+        try {
+          await netFetch(API_BASE + "/player/kvkk-consent", {
+            method: "POST",
+            headers: {
+              "Accept": "application/json",
+              "Content-Type": "application/json",
+              "X-Gorp-Game-Key": API_KEY
+            },
+            body: JSON.stringify({
+              player_uuid: playerUuid,
+              policy_version: "v1.0",
+              process_scope: "gorpx2_cloud_" + provider,
+              illumination_read: true,
+              explicit_consent: true,
+              device_info: (navigator.userAgent || "web").substring(0, 140)
+            })
+          });
+        } catch (_) {}
+      }
+
+      async function loadSnapshotByUuid(targetUuid) {
+        if (!targetUuid) return null;
+        var prov = "apple";
+        var em = "sync@apple.gorpx2.com";
+        var sig = await hmacSha256Hex(targetUuid + "|" + prov + "|" + em, SIGN_KEY);
+        var r = await netFetch(API_BASE + "/cloud/load", {
+          method: "POST",
+          headers: {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "X-Gorp-Game-Key": API_KEY
+          },
+          body: JSON.stringify({
+            player_uuid: targetUuid,
+            provider: prov,
+            email: em,
+            signature: sig
+          })
+        });
+        if (!r.ok) return null;
+        return await r.json();
+      }
+
+      async function verifyCredentialWithServer(provider, credId, authMode, nickname) {
+        var p3Uuid = await computeLegacyGame3Uuid(credId);
+        var r = await netFetch(API_BASE + "/cloud/passkey-auth", {
+          method: "POST",
+          headers: {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "X-Gorp-Game-Key": API_KEY
+          },
+          body: JSON.stringify({
+            provider: provider,
+            credential_id: credId,
+            auth_mode: authMode,
+            nickname: (nickname && nickname.trim()) ? nickname.trim() : "Oyuncu",
+            kvkk_approved: true
+          })
+        });
+        var d = await r.json();
+        if (d && d.ok) {
+          d.provider = provider;
+          d.p3_uuid = p3Uuid;
+          d.raw_cred_id = credId;
+          var uid = d.cloud_uuid || d.player_uuid || "";
+          d.cloud_uuid = uid;
+          if (uid && !d.snapshot_raw) {
+            try {
+              var loaded = await loadSnapshotByUuid(uid);
+              if (loaded && loaded.found && loaded.snapshot_raw) {
+                d.has_existing_save = true;
+                d.snapshot_raw = loaded.snapshot_raw;
+                if (loaded.recovery_code) d.recovery_code = loaded.recovery_code;
+              }
+            } catch (_) {}
+          }
+          sendKvkkRecord(uid, provider);
+        }
+        return d || { ok: false };
+      }
+
+      async function pushSingleCloudSave(targetUuid, sProv, email, stage, recCode, snapRaw) {
+        var sig = await hmacSha256Hex(targetUuid + "|" + sProv + "|" + email + "|" + stage, SIGN_KEY);
+        var rSave = await netFetch(API_BASE + "/cloud/save", {
+          method: "POST", keepalive: true,
+          headers: {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "X-Gorp-Game-Key": API_KEY
+          },
+          body: JSON.stringify({
+            player_uuid: targetUuid,
+            provider: sProv,
+            email: email,
+            stage: stage,
+            recovery_code: recCode || "",
+            snapshot_raw: snapRaw,
+            signature: sig,
+            force_overwrite: true,
+            kvkk_approved: true
+          })
+        });
+        return await rSave.json();
+      }
+
+      window.__gorpX2LocalGet = function(key) {
+        try { return localStorage.getItem(String(key)) || ""; } catch (_) { return ""; }
+      };
+
+      window.__gorpX2LocalSet = function(key, val) {
+        try {
+          var s = String(val || "");
+          if (!s) localStorage.removeItem(String(key));
+          else localStorage.setItem(String(key), s);
+        } catch (_) {}
+      };
+
+      window.__gorpX2CloudCall = async function(action, payloadJson) {
+        try {
+          var p = JSON.parse(payloadJson || "{}");
+
+          if (action === "zero_email_auth") {
+            var prov = String(p.provider || "apple").toLowerCase();
+            var mode = String(p.mode || "login").toLowerCase();
+            var nick = String(p.nickname || "Kaptan X2").trim();
+
+            if (mode === "clear" || prov === "logout_clear") {
+              clearAllPasskeyTokens();
+              return JSON.stringify({ ok: true, reason: "cleared" });
+            }
+
+            var pkKey = "gorp_x2_pk_cred_" + prov;
+
+            if (mode === "create") {
+              if (window.PublicKeyCredential && navigator.credentials && navigator.credentials.create) {
+                var tCreate = Date.now();
+                try {
+                  var ch = new Uint8Array(16), uid = new Uint8Array(16);
+                  crypto.getRandomValues(ch);
+                  crypto.getRandomValues(uid);
+                  var cred = await navigator.credentials.create({
+                    publicKey: {
+                      challenge: ch,
+                      rp: { name: "GORP Kafe", id: window.location.hostname },
+                      user: { id: uid, name: nick + " (" + prov + ")", displayName: nick },
+                      pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
+                      authenticatorSelection: { residentKey: "preferred", userVerification: "preferred" },
+                      timeout: 45000
+                    }
+                  });
+                  if (cred && cred.rawId) {
+                    var newCid = bytesToB64Url(new Uint8Array(cred.rawId));
+                    writePermanentToken(pkKey, newCid);
+                    return JSON.stringify(await verifyCredentialWithServer(prov, newCid, "passkey", nick));
+                  }
+                } catch (err) {
+                  if ((Date.now() - tCreate) > 700 && err && err.name === "NotAllowedError") {
+                    return JSON.stringify({ ok: false, reason: "user_cancelled" });
+                  }
+                }
+              }
+              var fallbackTok = getOrCreateDeviceToken(prov);
+              return JSON.stringify(await verifyCredentialWithServer(prov, fallbackTok, "device", nick));
+            }
+
+            // VARSAYILAN "login" MODU (Kibodoku birebir akisi)
+            var existingPk = "";
+            try { existingPk = localStorage.getItem(pkKey) || readCookie(pkKey) || ""; } catch (_) {}
+            if (existingPk.length >= 12) {
+              return JSON.stringify(await verifyCredentialWithServer(prov, existingPk, "passkey", nick));
+            }
+
+            var existingDev = readExistingDeviceToken(prov);
+            if (existingDev.length >= 12) {
+              return JSON.stringify(await verifyCredentialWithServer(prov, existingDev, "device", nick));
+            }
+
+            if (window.PublicKeyCredential && navigator.credentials && navigator.credentials.get) {
+              try {
+                var gCh = new Uint8Array(16);
+                crypto.getRandomValues(gCh);
+                var assertion = await navigator.credentials.get({
+                  publicKey: {
+                    challenge: gCh,
+                    rpId: window.location.hostname,
+                    userVerification: "preferred",
+                    timeout: 45000
+                  }
+                });
+                if (assertion && assertion.rawId) {
+                  var gCid = bytesToB64Url(new Uint8Array(assertion.rawId));
+                  writePermanentToken(pkKey, gCid);
+                  return JSON.stringify(await verifyCredentialWithServer(prov, gCid, "passkey", nick));
+                }
+              } catch (_) {
+                return JSON.stringify({ ok: false, reason: "no_passkey_found" });
+              }
+            }
+
+            var devTok = getOrCreateDeviceToken(prov);
+            return JSON.stringify(await verifyCredentialWithServer(prov, devTok, "device", nick));
+          }
+
+          if (action === "find_by_nick") {
+            var qRaw = String(p.nickname || "").trim();
+            var qProv = String(p.provider || "").trim().toLowerCase();
+            if (!qRaw) return JSON.stringify({ ok: false, found: false });
+
+            try {
+              var rDirect = await netFetch(API_BASE + "/cloud/find-account", {
+                method: "POST",
+                headers: {
+                  "Accept": "application/json",
+                  "Content-Type": "application/json",
+                  "X-Gorp-Game-Key": API_KEY
+                },
+                body: JSON.stringify({ nickname: qRaw, provider: qProv })
+              });
+              if (rDirect.ok) {
+                var dDirect = await rDirect.json();
+                if (dDirect && dDirect.ok && dDirect.found && dDirect.snapshot_raw) {
+                  return JSON.stringify({
+                    ok: true,
+                    found: true,
+                    origin_uuid: String(dDirect.origin_uuid || dDirect.player_uuid || dDirect.cloud_uuid || ""),
+                    nickname: String(dDirect.nickname || qRaw),
+                    recovery_code: String(dDirect.recovery_code || ""),
+                    max_stage: dDirect.max_stage || 1,
+                    snapshot_raw: dDirect.snapshot_raw
+                  });
+                }
+                if (dDirect && dDirect.ok && dDirect.found === false) {
+                  return JSON.stringify({ ok: true, found: false });
+                }
+              }
+            } catch (_) {}
+
+            // Yedek kurtarma kodu girildiyse dogrudan coz
+            if (qRaw.toUpperCase().indexOf("PRZ-") === 0 || qRaw.indexOf("-") >= 3) {
+              var rCode = await netFetch(API_BASE + "/cloud/recover-by-code", {
+                method: "POST",
+                headers: {
+                  "Accept": "application/json",
+                  "Content-Type": "application/json",
+                  "X-Gorp-Game-Key": API_KEY
+                },
+                body: JSON.stringify({ recovery_code: qRaw.toUpperCase() })
+              });
+              if (rCode.ok) {
+                var dCode = await rCode.json();
+                if (dCode && dCode.ok && dCode.snapshot_raw) {
+                  return JSON.stringify({
+                    ok: true,
+                    found: true,
+                    origin_uuid: dCode.cloud_uuid || "",
+                    recovery_code: dCode.recovery_code || qRaw.toUpperCase(),
+                    snapshot_raw: dCode.snapshot_raw
+                  });
+                }
+              }
+            }
+
+            // Canli liderlik katalogundan oyuncu adina ait UUID'yi bulup tam tahta kaydini cek
+            var targetKey = canonNick(qRaw);
+            var rAll = await netFetch(API_BASE + "/leaderboard?board_key=alltime&t=" + Date.now(), {
+              headers: { "Accept": "application/json", "X-Gorp-Game-Key": API_KEY }
+            });
+            if (rAll.ok) {
+              var dAll = await rAll.json();
+              var entries = (dAll && Array.isArray(dAll.entries)) ? dAll.entries : [];
+              for (var i = 0; i < entries.length; i++) {
+                var e = entries[i];
+                if (e && canonNick(e.nickname || "") === targetKey && e.player_uuid) {
+                  var snapLoad = await loadSnapshotByUuid(String(e.player_uuid));
+                  if (snapLoad && snapLoad.found && snapLoad.snapshot_raw) {
+                    return JSON.stringify({
+                      ok: true,
+                      found: true,
+                      origin_uuid: String(e.player_uuid),
+                      nickname: String(e.nickname || qRaw),
+                      recovery_code: snapLoad.recovery_code || "",
+                      snapshot_raw: snapLoad.snapshot_raw
+                    });
+                  }
+                }
+              }
+            }
+            return JSON.stringify({ ok: true, found: false });
+          }
+
+          if (action === "recover_code") {
+            var rRec = await netFetch(API_BASE + "/cloud/recover-by-code", {
+              method: "POST",
+              headers: {
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "X-Gorp-Game-Key": API_KEY
+              },
+              body: JSON.stringify({ recovery_code: String(p.recovery_code || "").trim().toUpperCase() })
+            });
+            return JSON.stringify(await rRec.json());
+          }
+
+          if (action === "save_progress") {
+            var uuid = String(p.player_uuid || "").trim();
+            var originUuid = String(p.origin_uuid || "").trim();
+            var sProv = String(p.provider || "apple").toLowerCase();
+            var email = String(p.email || "sync@apple.gorpx2.com").trim().toLowerCase();
+            var stage = Math.max(1, parseInt(p.stage, 10) || 1);
+            var sNick = String(p.nickname || "").trim();
+            var recC = String(p.recovery_code || "");
+            var snapRaw = String(p.snapshot_raw || "");
+
+            var dSave = await pushSingleCloudSave(uuid, sProv, email, stage, recC, snapRaw);
+            if (originUuid && originUuid !== uuid) {
+              pushSingleCloudSave(originUuid, sProv, email, stage, "", snapRaw).catch(function() {});
+            }
+
+            if (uuid && sNick) {
+              await netFetch(API_BASE + "/player/sync", {
+                method: "POST",
+                headers: {
+                  "Accept": "application/json",
+                  "Content-Type": "application/json",
+                  "X-Gorp-Game-Key": API_KEY
+                },
+                body: JSON.stringify({
+                  player_uuid: uuid,
+                  nickname: sNick,
+                  locale: "tr",
+                  max_stage: Math.min(999, stage),
+                  crown_tier: Math.min(10, Math.floor(stage / 2)),
+                  is_vip: false
+                })
+              }).catch(function() {});
+            }
+            return JSON.stringify(dSave || { ok: false });
+          }
+
+          if (action === "load_progress") {
+            var lUuid = String(p.player_uuid || "").trim();
+            var lProv = String(p.provider || "apple").toLowerCase();
+            var lEmail = String(p.email || "sync@apple.gorpx2.com").trim().toLowerCase();
+            var lSig = await hmacSha256Hex(lUuid + "|" + lProv + "|" + lEmail, SIGN_KEY);
+            var rLoad = await netFetch(API_BASE + "/cloud/load", {
+              method: "POST",
+              headers: {
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "X-Gorp-Game-Key": API_KEY
+              },
+              body: JSON.stringify({
+                player_uuid: lUuid,
+                provider: lProv,
+                email: lEmail,
+                signature: lSig
+              })
+            });
+            return JSON.stringify(await rLoad.json());
+          }
+
+          if (action === "account_deletion") {
+            var sub = String(p.sub_action || "status").toLowerCase();
+            var dUuid = String(p.player_uuid || "").trim();
+            var dNick = String(p.nickname || "").trim();
+            var dReason = String(p.reason || "user_in_app_request");
+            if (sub === "status") {
+              var qs = "player_uuid=" + encodeURIComponent(dUuid) +
+                       "&nickname=" + encodeURIComponent(dNick) +
+                       "&t=" + Date.now();
+              var rSt = await netFetch(API_BASE + "/account/deletion-status?" + qs, {
+                headers: { "Accept": "application/json", "X-Gorp-Game-Key": API_KEY }
+              });
+              if (rSt.ok) return JSON.stringify(await rSt.json());
+              return JSON.stringify({ ok: false, status: "active" });
+            }
+            var ep = (sub === "cancel") ? "/account/cancel-deletion" : "/account/request-deletion";
+            var rDel = await netFetch(API_BASE + ep, {
+              method: "POST",
+              headers: {
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "X-Gorp-Game-Key": API_KEY
+              },
+              body: JSON.stringify({
+                player_uuid: dUuid,
+                nickname: dNick,
+                reason: dReason
+              })
+            });
+            if (rDel.ok) return JSON.stringify(await rDel.json());
+            return JSON.stringify({ ok: false });
+          }
+
+          if (action === "share_challenge") {
+            var sTxt = String(p.text || "");
+            try {
+              if (navigator.clipboard && navigator.clipboard.writeText) {
+                await navigator.clipboard.writeText(sTxt);
+              }
+            } catch (_) {}
+            try {
+              if (navigator.share) {
+                await navigator.share({ title: "GORP Kafe", text: sTxt });
+                return JSON.stringify({ ok: true, shared: true });
+              }
+            } catch (_) {}
+            return JSON.stringify({ ok: true, shared: false });
+          }
+
+          if (action === "open_portal") {
+            var targetUrl = String(p.url || "https://games.gorp.com.tr/");
+            setTimeout(function() { window.location.href = targetUrl; }, 40);
+            return JSON.stringify({ ok: true });
+          }
+
+          if (action === "leaderboard") {
+            var bk = encodeURIComponent(String(p.board_key || "alltime"));
+            var rLb = await netFetch(API_BASE + "/leaderboard?board_key=" + bk + "&t=" + Date.now(), {
+              headers: {
+                "Accept": "application/json",
+                "X-Gorp-Game-Key": API_KEY
+              }
+            });
+            if (rLb.ok) {
+              return JSON.stringify(await rLb.json());
+            }
+            return JSON.stringify({ ok: false, entries: [] });
+          }
+        } catch (err) {
+          return JSON.stringify({ ok: false, reason: String(err) });
+        }
+        return JSON.stringify({ ok: false });
+      };
+    })();
+  </script>
+
+<script>
+(function(){
+  try {
+    var uk = 'gkf_player_uuid_v1';
+    var nk = 'gkf_nickname_v1';
+    var lk = 'gkf_best_level_v1';
+    var rx = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+    var u = localStorage.getItem(uk) || '';
+    if (!rx.test(u)) {
+      u = 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(c) {
+        var r = Math.random() * 16 | 0, v = c === 'x' ? r : (r & 0x3 | 0x8);
+        return v.toString(16);
+      });
+      localStorage.setItem(uk, u);
+    }
+    var sendSync = function(){
+      var nick = localStorage.getItem(nk) || ('Kaptan ' + u.replace(/-/g, '').slice(0, 4).toUpperCase());
+      var stg = parseInt(localStorage.getItem(lk) || '1', 10) || 1;
+      fetch('/api/v1/player/sync', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Accept': 'application/json',
+          'X-Gorp-Game-Key': 'gorp_live_GKF7mP4vR9wQ2xL8tY5nC3jF6bD1sA0e'
+        },
+        body: JSON.stringify({
+          player_uuid: u,
+          nickname: nick,
+          locale: 'tr',
+          max_stage: stg,
+          crown_tier: Math.min(10, Math.floor(stg / 5)),
+          is_vip: false
+        })
+      }).catch(function(){});
+    };
+    sendSync();
+    setInterval(function(){ if (!document.hidden) sendSync(); }, 110000);
+  } catch(e){}
+})();
+</script>
+</body>
+</html>
