@@ -6,6 +6,8 @@ import 'package:flutter/services.dart';
 import 'cafe_icons.dart';
 import 'dust_smoke_fx.dart';
 import 'gorp_platform.dart';
+import 'kafe_royal_hub.dart';
+import 'kafe_daily_cup.dart';
 import 'sfx_stub.dart' if (dart.library.io) 'sfx_io.dart' if (dart.library.js_interop) 'sfx_web.dart';
 
 typedef TileSlot = BoardTile?;
@@ -243,13 +245,706 @@ class MergePopScreen extends StatefulWidget {
   State<MergePopScreen> createState() => _MergePopScreenState();
 }
 
-class _MergePopScreenState extends State<MergePopScreen> {
+class _MergePopScreenState extends State<MergePopScreen> with WidgetsBindingObserver {
   static const int kCols = 4;
   static const int kRows = 7;
   static const int kTotalCells = kCols * kRows;
 
   final Random _rng = Random();
   final GorpKafePlatform _platform = GorpKafePlatform();
+  int _boardShakeStamp = 0;
+  late final KafeRoyalController _royal = KafeRoyalController(
+    onGrantGems: (int addGems, String toast) {
+      if (!mounted) return;
+      setState(() {
+        _gems += addGems;
+        _statusMessage = toast;
+      });
+      GorpSfx.play('pickup');
+      final String snap = _persistLocalSnapshot();
+      unawaited(_pushProgressToServer(snap));
+    },
+    onChanged: () {
+      if (mounted && _royal.isInitialized) setState(() {});
+    },
+  );
+
+  late final KafeDailyCupController _cup = KafeDailyCupController(
+    onChanged: () {
+      if (mounted && _royal.isInitialized) setState(() {});
+    },
+  );
+  bool _inDailyCup = false;
+  bool _cupTransitioningStage = false;
+  List<TileSlot> _careerBoardBackup = <TileSlot>[];
+  Set<int> _careerFrozenBackup = <int>{};
+  int _careerWavesBackup = 0;
+  int _careerScoreBackup = 0;
+  int _careerBestScoreBackup = 0;
+  int? _careerActiveFamBackup;
+  Timer? _cupStageTimer;
+
+  void _openDailyCupDialog() {
+    _cancelActiveDragRestore();
+    GorpSfx.play('pickup');
+    showDialog<void>(
+      context: context,
+      builder: (BuildContext ctx) => KafeDailyCupModal(
+        controller: _cup,
+        platform: _platform,
+        playerLevel: _level,
+        onStartTournament: _startDailyCupRun,
+      ),
+    );
+  }
+
+  void _startDailyCupRun() {
+    _cancelActiveDragRestore();
+    _victoryDelayTimer?.cancel();
+    _cupStageTimer?.cancel();
+    _comboTimer?.cancel();
+
+    if (!_inDailyCup) {
+      _careerBoardBackup = List<TileSlot>.from(_board);
+      _careerFrozenBackup = Set<int>.from(_royal.frozenTileIds);
+      _careerWavesBackup = _royal.rushWavesLeft;
+      _careerScoreBackup = _score;
+      _careerBestScoreBackup = _bestScore;
+      _careerActiveFamBackup = _activeFamilyId;
+    }
+
+    _inDailyCup = true;
+    _cupTransitioningStage = false;
+    _cup.beginRun();
+    _loadDailyCupStage(1);
+  }
+
+  void _loadDailyCupStage(int stage) {
+    _cancelActiveDragRestore();
+    _victoryDelayTimer?.cancel();
+    _popEffects.clear();
+    _collisionSparks.clear();
+    _tileBumps.clear();
+    _undoStack.clear();
+    _hintGuide = null;
+    _selectedIndex = null;
+    _reachableEmpty = <int>{};
+    _reachableMatchApproach = <int, int>{};
+    _combo = 0;
+    _awaitingVictoryOverlay = false;
+    _levelCleared = false;
+    _cupTransitioningStage = false;
+
+    _royal.resetBoardHazardsForLevel(1);
+
+    final List<KafeCupTileSpec> specs = _cup.generateStageSpecs(
+      stage: stage,
+      totalCells: kTotalCells,
+      familyLimit: _unlockedFamilyCountForLevel(max(_level, 12)),
+      verifySolvable: (List<KafeCupTileSpec> cand) {
+        final List<TileSlot> test = List<TileSlot>.filled(kTotalCells, null);
+        for (int i = 0; i < cand.length; i++) {
+          test[cand[i].cellIndex] = BoardTile(
+            id: i + 1,
+            familyId: cand[i].familyId,
+            stage: cand[i].stage,
+          );
+        }
+        return _verifyBoardSolvable(test);
+      },
+    );
+
+    for (int i = 0; i < kTotalCells; i++) {
+      _board[i] = null;
+    }
+    _activeFamilyId = null;
+    for (final KafeCupTileSpec sp in specs) {
+      final BoardTile created = BoardTile(
+        id: _nextTileId++,
+        familyId: sp.familyId,
+        stage: sp.stage,
+      );
+      _board[sp.cellIndex] = created;
+      _activeFamilyId ??= sp.familyId;
+      if (sp.frozen) {
+        _royal.freezeTile(created.id);
+      }
+    }
+
+    GorpSfx.play('pickup');
+    if (mounted) setState(() {});
+  }
+
+  void _onDailyCupStageBoardCleared() {
+    _victoryDelayTimer?.cancel();
+    _awaitingVictoryOverlay = false;
+    _levelCleared = false;
+    if (_cupTransitioningStage) return;
+    _cupTransitioningStage = true;
+
+    if (_cup.currentStage < 3) {
+      _cup.advanceToNextStage();
+      _cupStageTimer?.cancel();
+      _cupStageTimer = Timer(const Duration(milliseconds: 620), () {
+        if (!mounted || !_inDailyCup) return;
+        _loadDailyCupStage(_cup.currentStage);
+      });
+      if (mounted) setState(() {});
+      return;
+    }
+
+    final KafeCupFinishReport report = _cup.finishRun(_platform.nickname);
+    _cupStageTimer?.cancel();
+    _cupStageTimer = Timer(const Duration(milliseconds: 680), () {
+      if (!mounted) return;
+      _restoreCareerBoardAfterCup(
+        addCareerScore: report.netCareerGain,
+        addGems: report.gemsAwarded,
+      );
+      showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (BuildContext ctx) => KafeDailyCupResultModal(
+          report: report,
+          onRematch: _startDailyCupRun,
+          onReturnCareer: () {},
+        ),
+      );
+    });
+  }
+
+  void _exitDailyCupEarly() {
+    _cup.stopRunTimer();
+    _cupStageTimer?.cancel();
+    _restoreCareerBoardAfterCup(addCareerScore: 0, addGems: 0);
+    _royal.notifyBanner('Turnuvadan \u00e7\u0131k\u0131ld\u0131 \u2022 Normal seviyene kald\u0131\u011f\u0131n yerden devam!');
+  }
+
+  void _restoreCareerBoardAfterCup({
+    required int addCareerScore,
+    required int addGems,
+  }) {
+    _cancelActiveDragRestore();
+    _victoryDelayTimer?.cancel();
+    _inDailyCup = false;
+    _cupTransitioningStage = false;
+    _awaitingVictoryOverlay = false;
+    _levelCleared = false;
+    _undoStack.clear();
+    _hintGuide = null;
+    _selectedIndex = null;
+    _reachableEmpty = <int>{};
+    _reachableMatchApproach = <int, int>{};
+
+    _royal.resetBoardHazardsForLevel(_level);
+    _royal.rushWavesLeft = _careerWavesBackup;
+    if (_careerBoardBackup.length == kTotalCells) {
+      for (int i = 0; i < kTotalCells; i++) {
+        _board[i] = _careerBoardBackup[i];
+      }
+    }
+    for (final int fId in _careerFrozenBackup) {
+      _royal.freezeTile(fId);
+    }
+
+    _activeFamilyId = _careerActiveFamBackup;
+    _score = _careerScoreBackup + addCareerScore;
+    _bestScore = max(_careerBestScoreBackup, _score);
+    _gems += addGems;
+
+    final String snap = _persistLocalSnapshot();
+    if (addCareerScore > 0 || addGems > 0) {
+      unawaited(_pushProgressToServer(snap));
+    }
+    if (mounted) setState(() {});
+  }
+  void _initRoyalMeta() {
+    unawaited(_cup.init(_platform));
+    _royal.onRushWaveDue = _spawnRushOrderWave;
+    _royal.onUrgentExpired = _onUrgentOrderExpired;
+    _setupRushAndIceForCurrentBoard(_level);
+    unawaited(
+      _royal.init(
+        currentLevel: _level,
+        currentScore: _score,
+        playerNick: _platform.nickname,
+      ),
+    );
+    _platform.fetchLeaderboard('alltime').then((List<LeaderboardRow> list) {
+      if (mounted) {
+        _royal.seedOpponentsFromLeaderboard(list, _platform.nickname);
+      }
+    });
+  }
+
+  void _setupRushAndIceForCurrentBoard(int lvl) {
+    _royal.resetBoardHazardsForLevel(lvl);
+    if (lvl < KafeRoyalController.kUnlockRushAndIce) return;
+
+    int? safeA;
+    int? safeB;
+    for (int i = 0; i < kTotalCells; i++) {
+      final BoardTile? t = _board[i];
+      if (t == null) continue;
+      final Map<int, int> parents = _bfsEmptyCorridor(_board, i);
+      final Map<int, int> matches =
+          _findReachableMatchesForTile(_board, i, t, parents);
+      if (matches.isNotEmpty) {
+        safeA = i;
+        safeB = matches.keys.first;
+        break;
+      }
+    }
+
+    final int targetIce = _royal.initialIceCountForLevel(lvl);
+    final List<int> occupied = <int>[];
+    for (int i = 0; i < kTotalCells; i++) {
+      if (_board[i] != null && i != safeA && i != safeB) {
+        occupied.add(i);
+      }
+    }
+    occupied.shuffle(_rng);
+
+    final Set<String> frozenKeys = <String>{};
+    int frozenCount = 0;
+    for (final int idx in occupied) {
+      if (frozenCount >= targetIce) break;
+      final BoardTile t = _board[idx]!;
+      final String pairKey = '${t.familyId}_${t.stage}';
+      if (frozenKeys.contains(pairKey)) continue;
+      frozenKeys.add(pairKey);
+      _royal.freezeTile(t.id);
+      frozenCount++;
+    }
+
+    if (lvl >= KafeRoyalController.kUnlockUrgent &&
+        safeA != null &&
+        _board[safeA] != null) {
+      _royal.registerUrgentTile(_board[safeA]!.id, seconds: 16);
+    }
+  }
+
+  void _onTapFrozenTile(int idx) {
+    GorpSfx.play('drop');
+    if (_royal.hapticsEnabled) HapticFeedback.mediumImpact();
+    final int bumpId = _nextFxId++;
+    setState(() {
+      _tileBumps[idx] = TileBump(id: bumpId, dx: 1.0, dy: 0.0);
+    });
+    _royal.notifyBanner(
+      '\u2744\uFE0F Buzlu Kutu! Yan\u0131nda patlatma yaparak veya e\u015fini getirerek k\u0131r!',
+    );
+    Timer(const Duration(milliseconds: 240), () {
+      if (mounted && _tileBumps[idx]?.id == bumpId) {
+        setState(() => _tileBumps.remove(idx));
+      }
+    });
+  }
+
+  void _onNonMergeSlideCompleted() {
+    if (_inDailyCup) {
+      _cup.recordSlideMove();
+      return;
+    }
+    if (!mounted ||
+        _level < KafeRoyalController.kUnlockRushAndIce ||
+        _levelCleared ||
+        _awaitingVictoryOverlay) {
+      return;
+    }
+    final bool waveTriggered = _royal.registerEmptySlide(_level);
+    if (!waveTriggered) {
+      _checkBoardDeadlockState();
+    }
+  }
+
+  void _onUrgentOrderExpired(int tileId) {
+    if (!mounted || _levelCleared || _awaitingVictoryOverlay) return;
+    if (_dragTile?.id == tileId) {
+      _royal.extendUrgentGrace(tileId, 1500);
+      return;
+    }
+    int? targetIdx;
+    for (int i = 0; i < kTotalCells; i++) {
+      if (_board[i]?.id == tileId) {
+        targetIdx = i;
+        break;
+      }
+    }
+    if (targetIdx == null) return;
+    _royal.freezeTile(tileId);
+    GorpSfx.play('drop');
+    if (_royal.hapticsEnabled) HapticFeedback.mediumImpact();
+    final int bumpId = _nextFxId++;
+    _tileBumps[targetIdx] = TileBump(id: bumpId, dx: 1.0, dy: 0.0);
+    _royal.notifyBanner('\u2744\uFE0F Acil Sipari\u015f So\u011fudu ve Buz Tuttu!');
+    Timer(const Duration(milliseconds: 240), () {
+      if (mounted && _tileBumps[targetIdx]?.id == bumpId) {
+        setState(() => _tileBumps.remove(targetIdx));
+      }
+    });
+    _checkBoardDeadlockState();
+  }
+
+  void _spawnRushOrderWave() {
+    if (!mounted ||
+        _level < KafeRoyalController.kUnlockRushAndIce ||
+        _levelCleared ||
+        _awaitingVictoryOverlay ||
+        _royal.isServiceLocked ||
+        _remainingTiles == 0) {
+      return;
+    }
+    if (_dragTile != null || _isAnimatingSlide || _activePointerId != null) {
+      _royal.deferRushWaveBriefly();
+      return;
+    }
+
+    final List<int> emptyCells = <int>[];
+    for (int i = 0; i < kTotalCells; i++) {
+      if (_board[i] == null) emptyCells.add(i);
+    }
+
+    if (emptyCells.length < 2) {
+      _royal.lockService('Tezgah tamamen doldu, yeni sipari\u015fe yer kalmad\u0131!');
+      return;
+    }
+
+    // 8 birimlik kendi icinde tam temizlenen siparis grubu (yetim tas birakmaz)
+    final List<int> waveStages =
+        (_level >= 20 && emptyCells.length >= 6) ? <int>[3, 2, 2] : <int>[3, 3];
+    final int famCount = _unlockedFamilyCountForLevel(_level);
+    final int famId = _rng.nextInt(max(1, famCount));
+
+    List<int>? chosenSlots;
+    for (int attempt = 0; attempt < 14; attempt++) {
+      emptyCells.shuffle(_rng);
+      final List<int> pick = emptyCells.take(waveStages.length).toList();
+      final List<TileSlot> test = List<TileSlot>.from(_board);
+      for (int i = 0; i < waveStages.length; i++) {
+        test[pick[i]] = BoardTile(
+          id: _nextTileId + i,
+          familyId: famId,
+          stage: waveStages[i],
+        );
+      }
+      if (emptyCells.length <= waveStages.length + 2 ||
+          _verifyBoardSolvable(test)) {
+        chosenSlots = pick;
+        break;
+      }
+    }
+    chosenSlots ??= emptyCells.take(waveStages.length).toList();
+
+    int? urgentCandidateId;
+    for (int i = 0; i < waveStages.length; i++) {
+      final BoardTile created = BoardTile(
+        id: _nextTileId++,
+        familyId: famId,
+        stage: waveStages[i],
+      );
+      _board[chosenSlots[i]] = created;
+      urgentCandidateId ??= created.id;
+    }
+
+    _undoStack.clear();
+    _hintGuide = null;
+    _selectedIndex = null;
+    _reachableEmpty = <int>{};
+    _reachableMatchApproach = <int, int>{};
+
+    if (_level >= KafeRoyalController.kUnlockUrgent &&
+        urgentCandidateId != null) {
+      _royal.registerUrgentTile(urgentCandidateId, seconds: 15);
+    }
+
+    _royal.consumeRushWave(waveStages.length);
+    GorpSfx.play('drop');
+    if (_royal.hapticsEnabled) HapticFeedback.mediumImpact();
+    _persistLocalSnapshot();
+    setState(() {});
+    _checkBoardDeadlockState();
+  }
+
+  void _spawnFrostShatterVisual(int cellIndex) {
+    final int fxId = _nextFxId++;
+    _popEffects.add(
+      PopEffect(
+        id: fxId,
+        cellIndex: cellIndex,
+        color: const Color(0xFF38BDF8),
+        label: '\u2744\uFE0F +45',
+        isBigPop: false,
+      ),
+    );
+    Timer(const Duration(milliseconds: 460), () {
+      if (mounted) {
+        setState(() {
+          _popEffects.removeWhere((PopEffect e) => e.id == fxId);
+        });
+      }
+    });
+  }
+
+  void _processPostMergeHazards(int cellIndex) {
+    if (!mounted) return;
+    final Set<int> aliveIds = <int>{};
+    for (final TileSlot s in _board) {
+      if (s != null) aliveIds.add(s.id);
+    }
+    if (_dragTile != null) aliveIds.add(_dragTile!.id);
+
+    final KafeMergedHazardSummary summary =
+        _royal.consumeCompletedHazards(aliveIds);
+    int bonusPts = 0;
+
+    if (summary.urgentCleared > 0) {
+      bonusPts += 180 * summary.urgentCleared;
+      _gems += 2 * summary.urgentCleared;
+      _royal.notifyBanner(
+        '\u{1F525} AC\u0130L S\u0130PAR\u0130\u015e YET\u0130\u015eT\u0130! +${180 * summary.urgentCleared} Puan & +${2 * summary.urgentCleared} \u{1F48E}',
+      );
+    }
+    if (summary.frozenDirectCleared > 0) {
+      bonusPts += 45 * summary.frozenDirectCleared;
+    }
+
+    final int r = cellIndex ~/ kCols;
+    final int c = cellIndex % kCols;
+    const List<IntList> dirs = <IntList>[
+      <int>[-1, 0],
+      <int>[1, 0],
+      <int>[0, -1],
+      <int>[0, 1],
+    ];
+    int crackedNeighbors = 0;
+    for (final IntList d in dirs) {
+      final int nr = r + d[0];
+      final int nc = c + d[1];
+      if (nr < 0 || nr >= kRows || nc < 0 || nc >= kCols) continue;
+      final int nIdx = nr * kCols + nc;
+      final BoardTile? nt = _board[nIdx];
+      if (nt != null && _royal.unfreezeTile(nt.id)) {
+        crackedNeighbors++;
+        bonusPts += 45;
+        _spawnFrostShatterVisual(nIdx);
+      }
+    }
+
+    if (crackedNeighbors > 0 && summary.urgentCleared == 0) {
+      _royal.notifyBanner(
+        '\u2744\uFE0F $crackedNeighbors Buzlu Kutu K\u0131r\u0131ld\u0131! +${crackedNeighbors * 45} Puan',
+      );
+    }
+
+    if (bonusPts > 0) {
+      _score += bonusPts;
+      if (_score > _bestScore) _bestScore = _score;
+      _persistLocalSnapshot();
+      setState(() {});
+    }
+
+    if (_remainingTiles == 0) {
+      _royal.clearAllHazardsOnVictory();
+      if (_inDailyCup) {
+        _onDailyCupStageBoardCleared();
+      }
+    } else if (!_inDailyCup) {
+      _checkBoardDeadlockState();
+    }
+  }
+
+  void _checkBoardDeadlockState() {
+    if (!mounted ||
+        _level < KafeRoyalController.kUnlockRushAndIce ||
+        _levelCleared ||
+        _awaitingVictoryOverlay ||
+        _royal.isServiceLocked ||
+        _dragTile != null ||
+        _isAnimatingSlide ||
+        _remainingTiles == 0) {
+      return;
+    }
+
+    bool hasImmediateUnfrozenMerge = false;
+    bool canAnyUnfrozenSlide = false;
+
+    for (int i = 0; i < kTotalCells; i++) {
+      final BoardTile? t = _board[i];
+      if (t == null || _royal.isTileFrozen(t.id)) continue;
+      final Map<int, int> parents = _bfsEmptyCorridor(_board, i);
+      if (parents.length > 1) canAnyUnfrozenSlide = true;
+      final Map<int, int> matches =
+          _findReachableMatchesForTile(_board, i, t, parents);
+      if (matches.isNotEmpty) {
+        hasImmediateUnfrozenMerge = true;
+        break;
+      }
+    }
+
+    if (hasImmediateUnfrozenMerge) return;
+
+    if (!canAnyUnfrozenSlide) {
+      _royal.lockService(
+        'Hareket edebilecek a\u00e7\u0131k koridor kalmad\u0131, t\u00fcm yollar kapand\u0131!',
+      );
+return;
+    }
+  }
+
+  void _rescueLockedServiceWithGems() {
+    if (_gems < 3) {
+      GorpSfx.play('drop');
+      _royal.notifyBanner(
+        '3 Elmas gerekli! G\u00f6rev ve Zirve sand\u0131klar\u0131ndan toplayabilirsin.',
+      );
+      return;
+    }
+    setState(() {
+      _gems -= 3;
+      _royal.unlockAndClearCurrentHazards();
+
+      final int emptyNow = _board.where((TileSlot s) => s == null).length;
+      if (emptyNow < 3 || _findBestCorridorMove(_board) == null) {
+        int pairA = -1;
+        int pairB = -1;
+        for (int i = 0; i < kTotalCells && pairA < 0; i++) {
+          final BoardTile? ti = _board[i];
+          if (ti == null) continue;
+          for (int j = i + 1; j < kTotalCells; j++) {
+            final BoardTile? tj = _board[j];
+            if (tj != null &&
+                tj.familyId == ti.familyId &&
+                tj.stage == ti.stage) {
+              pairA = i;
+              pairB = j;
+              break;
+            }
+          }
+        }
+        if (pairA >= 0 && pairB >= 0) {
+          final BoardTile base = _board[pairA]!;
+          _board[pairA] = null;
+          if (base.stage < 3) {
+            _board[pairB] = BoardTile(
+              id: _nextTileId++,
+              familyId: base.familyId,
+              stage: base.stage + 1,
+            );
+          } else {
+            _board[pairB] = null;
+          }
+          _spawnFrostShatterVisual(pairB);
+        }
+      }
+
+      if (_remainingTiles >= 2 && _findBestCorridorMove(_board) == null) {
+        final List<BoardTile> tiles = _board.whereType<BoardTile>().toList();
+        final List<int> slots =
+            List<int>.generate(kTotalCells, (int idx) => idx);
+        for (int attempt = 0; attempt < 25; attempt++) {
+          slots.shuffle(_rng);
+          final List<TileSlot> cand = List<TileSlot>.filled(kTotalCells, null);
+          for (int k = 0; k < tiles.length; k++) {
+            cand[slots[k]] = tiles[k];
+          }
+          if (_findBestCorridorMove(cand) != null) {
+            for (int idx = 0; idx < kTotalCells; idx++) {
+              _board[idx] = cand[idx];
+            }
+            break;
+          }
+        }
+      }
+    });
+
+    GorpSfx.play('pickup');
+    final String snap = _persistLocalSnapshot();
+    unawaited(_pushProgressToServer(snap));
+    if (_remainingTiles == 0) {
+      _royal.clearAllHazardsOnVictory();
+      _generateLevel(_level + 1, persistNow: true);
+    }
+  }
+
+  void _restartLockedServiceLevel() {
+    _royal.resetStreakOnGiveUp();
+    _royal.suppressNextTransition();
+    GorpSfx.play('drop');
+    _generateLevel(_level, persistNow: true);
+  }
+
+  String _handleRoyalPop(
+    String rawLabel, {
+    required bool isBigPop,
+    required int comboScale,
+  }) {
+    if (_inDailyCup) {
+      _score = _careerScoreBackup;
+      _bestScore = _careerBestScoreBackup;
+      if (isBigPop && comboScale >= 2) _boardShakeStamp++;
+      if (_royal.hapticsEnabled) HapticFeedback.lightImpact();
+      final int effCombo = max(comboScale, _combo);
+      if (effCombo >= 2) {
+        _royal.onTileMerged(
+          isStarPop: false,
+          combo: effCombo,
+          newScore: _careerScoreBackup,
+          level: 1,
+        );
+      }
+      return _cup.recordMergeAndFormatLabel(
+        isStarPop: isBigPop,
+        combo: effCombo,
+      );
+    }
+    String outLabel = rawLabel;
+    final int tierMult = KafeRoyalController.levelScoreMultiplier(_level);
+    if (tierMult > 1) {
+      final RegExpMatch? m = RegExp(r'\+(\d+)').firstMatch(rawLabel);
+      final int basePts = m != null ? (int.tryParse(m.group(1)!) ?? 0) : 0;
+      if (basePts > 0) {
+        final int extra = basePts * (tierMult - 1);
+        _score += extra;
+        if (_score > _bestScore) _bestScore = _score;
+        outLabel = rawLabel.replaceFirst('+$basePts', '+${basePts * tierMult}');
+      }
+    }
+    if (isBigPop && comboScale >= 2) _boardShakeStamp++;
+    if (_royal.hapticsEnabled) HapticFeedback.lightImpact();
+    _royal.onTileMerged(
+      isStarPop: isBigPop,
+      combo: max(comboScale, _combo),
+      newScore: _score,
+      level: _level,
+    );
+    return outLabel;
+  }
+
+  void _openRoyalSettingsDialog() {
+    _cancelActiveDragRestore();
+    GorpSfx.play('pickup');
+    showDialog<void>(
+      context: context,
+      builder: (BuildContext ctx) => KafeRoyalSettingsModal(
+        controller: _royal,
+        level: _level,
+        soundMuted: _soundMuted,
+        onToggleSound: () {
+          setState(() {
+            _soundMuted = !_soundMuted;
+            GorpSfx.muted = _soundMuted;
+          });
+          if (!_soundMuted) GorpSfx.play('pickup');
+          _persistLocalSnapshot();
+        },
+        onOpenCloudSave: _openProfileDialog,
+        onOpenLeaderboard: () {
+          _openLeaderboardDialog();
+        },
+      ),
+    );
+  }
   final List<TileSlot> _board = List<TileSlot>.filled(kTotalCells, null);
   final List<BoardSnapshot> _undoStack = [];
   final List<PopEffect> _popEffects = [];
@@ -304,19 +999,42 @@ class _MergePopScreenState extends State<MergePopScreen> {
   Timer? _cloudDebounceTimer;
   Timer? _victoryDelayTimer;
 
+  bool _isAppActive = true;
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _sessionStartedAt = DateTime.now();
     _bootWithPersistence();
+    _initRoyalMeta();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _royal.dispose();
+    _cupStageTimer?.cancel();
+    _cup.dispose();
     _comboTimer?.cancel();
     _cloudDebounceTimer?.cancel();
     _victoryDelayTimer?.cancel();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final bool active = state == AppLifecycleState.resumed;
+    if (_isAppActive == active) return;
+    _isAppActive = active;
+    _royal.setAppBackgrounded(!active);
+    _cup.isPaused = !active;
+    if (!active) {
+      _cancelActiveDragRestore();
+      _cloudDebounceTimer?.cancel();
+      _persistLocalSnapshot();
+    }
+    if (mounted) setState(() {});
   }
 
   int get _remainingTiles =>
@@ -333,7 +1051,7 @@ class _MergePopScreenState extends State<MergePopScreen> {
     bool restoredBoard = false;
 
     if (saved != null) {
-      _level = (int.tryParse('${saved['currentLevel'] ?? 1}') ?? 1).clamp(1, 999);
+      _level = (int.tryParse('${saved['currentLevel'] ?? 1}') ?? 1).clamp(1, 99999);
       _bestLevel =
           max(_level, int.tryParse('${saved['bestLevel'] ?? _level}') ?? _level);
       _score = max(0, int.tryParse('${saved['score'] ?? 0}') ?? 0);
@@ -411,6 +1129,7 @@ class _MergePopScreenState extends State<MergePopScreen> {
   }
 
   void _applyRemoteSnapshot(JsonMap remote) {
+    _royal.suppressNextTransition();
     _cancelActiveDragRestore();
     _victoryDelayTimer?.cancel();
     _awaitingVictoryOverlay = false;
@@ -418,7 +1137,7 @@ class _MergePopScreenState extends State<MergePopScreen> {
 
     _level =
         (int.tryParse('${remote['currentLevel'] ?? remote['stage'] ?? 1}') ?? 1)
-            .clamp(1, 999);
+            .clamp(1, 99999);
     _bestLevel =
         max(_level, int.tryParse('${remote['bestLevel'] ?? _level}') ?? _level);
     _score = max(
@@ -794,6 +1513,7 @@ class _MergePopScreenState extends State<MergePopScreen> {
   }
 
   void _generateLevel(int lvl, {bool persistNow = true, bool updateUi = true}) {
+    _royal.onLevelTransition(targetLevel: lvl, wasCleared: _levelCleared);
     _cancelActiveDragRestore();
     _comboTimer?.cancel();
     _victoryDelayTimer?.cancel();
@@ -961,6 +1681,7 @@ class _MergePopScreenState extends State<MergePopScreen> {
       _statusMessage = 'SV $lvl • Günün Menüsü: $menuSummary';
     }
 
+    _setupRushAndIceForCurrentBoard(lvl);
     if (persistNow) _scheduleCloudAndScoreSync(immediate: true);
     if (updateUi && mounted) setState(() {});
   }
@@ -1004,7 +1725,7 @@ class _MergePopScreenState extends State<MergePopScreen> {
     final BoardTile? tile = _board[idx];
     if (tile == null) {
       if (_selectedIndex != null && _reachableEmpty.contains(idx)) {
-        _animateCorridorAction(_selectedIndex!, idx, isMerge: false);
+        _animateCorridorAction(_selectedIndex!, idx, isMerge: false).then((_) => _onNonMergeSlideCompleted());
       } else if (_selectedIndex != null) {
         setState(() {
           _selectedIndex = null;
@@ -1012,6 +1733,17 @@ class _MergePopScreenState extends State<MergePopScreen> {
           _reachableMatchApproach = {};
         });
       }
+      return;
+    }
+
+    if (_royal.isTileFrozen(tile.id)) {
+      if (_selectedIndex != null &&
+          _selectedIndex != idx &&
+          _reachableMatchApproach.containsKey(idx)) {
+        _animateCorridorAction(_selectedIndex!, idx, isMerge: true);
+        return;
+      }
+      _onTapFrozenTile(idx);
       return;
     }
 
@@ -1281,7 +2013,10 @@ class _MergePopScreenState extends State<MergePopScreen> {
     _dragTrail = <int>[];
     _reachableEmpty = {};
     _reachableMatchApproach = {};
-    if (moved) _persistLocalSnapshot();
+    if (moved) {
+      _persistLocalSnapshot();
+      _onNonMergeSlideCompleted();
+    }
     setState(() {});
   }
 
@@ -1606,13 +2341,15 @@ class _MergePopScreenState extends State<MergePopScreen> {
     int? fromCellIndex,
     int comboScale = 1,
   }) {
+    final String effectiveLabel = _handleRoyalPop(label, isBigPop: isBigPop, comboScale: comboScale);
+    Timer.run(() => _processPostMergeHazards(cellIndex));
     final int fxId = _nextFxId++;
     _popEffects.add(PopEffect(
       id: fxId,
       cellIndex: cellIndex,
       fromCellIndex: fromCellIndex,
       color: color,
-      label: label,
+      label: effectiveLabel,
       isBigPop: isBigPop,
       comboScale: comboScale,
     ));
@@ -1626,6 +2363,7 @@ class _MergePopScreenState extends State<MergePopScreen> {
   }
 
   void _showHint() {
+    if (_inDailyCup) _cup.addHintPenaltySeconds(4);
     if (_levelCleared || _awaitingVictoryOverlay || _isAnimatingSlide) return;
     _cancelActiveDragRestore();
     GorpSfx.play('pickup');
@@ -1653,6 +2391,12 @@ class _MergePopScreenState extends State<MergePopScreen> {
   }
 
   void _undoLastMove() {
+    if (_inDailyCup) {
+      GorpSfx.play('drop');
+      _cup.notifyCupBanner('\u{1F512} Ortak Turnuva disiplininde Geri Al kapal\u0131d\u0131r!');
+      return;
+    }
+    if (_undoStack.isNotEmpty) _royal.onUndoUsed();
     if (_levelCleared || _awaitingVictoryOverlay || _isAnimatingSlide) return;
     _cancelActiveDragRestore();
     if (_undoStack.isEmpty) {
@@ -1697,6 +2441,8 @@ class _MergePopScreenState extends State<MergePopScreen> {
 
     final List<TileSlot> prevSnap = List<TileSlot>.from(_board);
     _pushUndo(prevSnap, _score);
+    _royal.crackSomeIceOnShuffle(2);
+    if (_inDailyCup) _cup.addExtraMoves(3);
 
     List<TileSlot> candidate = List<TileSlot>.filled(kTotalCells, null);
     for (int attempt = 0; attempt < 20; attempt++) {
@@ -1726,6 +2472,11 @@ class _MergePopScreenState extends State<MergePopScreen> {
   }
 
   void _useMagnet() {
+    if (_inDailyCup) {
+      GorpSfx.play('drop');
+      _cup.notifyCupBanner('\u{1F512} Adil yar\u0131\u015f i\u00e7in Turnuvada M\u0131knat\u0131s kapal\u0131d\u0131r!');
+      return;
+    }
     if (_levelCleared || _awaitingVictoryOverlay || _isAnimatingSlide) return;
     _cancelActiveDragRestore();
     if (_gems < 5) {
@@ -1822,193 +2573,355 @@ class _MergePopScreenState extends State<MergePopScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final ItemFamily? activeFam = _activeFamilyId != null
+    final bool modalOpen = ModalRoute.of(context)?.isCurrent == false;
+    final bool pausedNow = !_isAppActive || modalOpen;
+    _cup.isPaused = pausedNow;
+    _royal.syncPauseState(
+      pausedNow || _inDailyCup || _levelCleared || _awaitingVictoryOverlay,
+    );
+
+    ItemFamily? activeFam = _activeFamilyId != null
         ? kFamilies[_activeFamilyId! % kFamilies.length]
         : null;
+    if (activeFam == null) {
+      for (final TileSlot s in _board) {
+        if (s != null) {
+          activeFam = kFamilies[s.familyId % kFamilies.length];
+          break;
+        }
+      }
+      activeFam ??= kFamilies.first;
+    }
+
+    final bool showEvents = _inDailyCup || _royal.liveEventsEnabled;
+    final bool showRush = !_inDailyCup &&
+        showEvents &&
+        _level >= KafeRoyalController.kUnlockRushAndIce &&
+        _royal.rushWavesLeft > 0;
+    final bool showRecipe = _royal.showRecipeStrip;
 
     return Scaffold(
-      backgroundColor: const Color(0xFF1F1611),
-      body: SafeArea(
-        child: LayoutBuilder(
-          builder: (context, screen) {
-            const double gap = 6.0;
-            const double boardPad = 8.0;
-            const double chromeH = 226.0;
+      backgroundColor: const Color(0xFF24160D),
+      body: TickerMode(
+        enabled: _isAppActive,
+        child: SafeArea(
+          child: LayoutBuilder(
+            builder: (BuildContext context, BoxConstraints screen) {
+              const double gap = 7.0;
+              const double boardPad = 10.0;
+              final double chromeH = 175.0 +
+                  (_inDailyCup ? 66.0 : (showEvents ? 87.0 : 0.0)) +
+                  (showRush ? 24.0 : 0.0) +
+                  (showRecipe ? 46.0 : 0.0);
 
-            final double maxBoardH =
-                (screen.maxHeight - chromeH).clamp(220.0, 660.0);
-            final double maxBoardW =
-                (screen.maxWidth - 28.0).clamp(200.0, 405.0);
+              final double maxBoardH =
+                  (screen.maxHeight - chromeH).clamp(155.0, 670.0);
+              final double maxBoardW =
+                  (screen.maxWidth - 34.0).clamp(200.0, 402.0);
+              final double cellByW =
+                  (maxBoardW - boardPad * 2 - gap * (kCols - 1)) / kCols;
+              final double cellByH =
+                  (maxBoardH - boardPad * 2 - gap * (kRows - 1)) / kRows;
+              final double cellSize = min(cellByW, cellByH).clamp(24.0, 74.0);
 
-            final double cellByW =
-                (maxBoardW - boardPad * 2 - gap * (kCols - 1)) / kCols;
-            final double cellByH =
-                (maxBoardH - gap * (kRows - 1)) / kRows;
-            final double cellSize = min(cellByW, cellByH).clamp(34.0, 76.0);
+              final double gridW = cellSize * kCols + gap * (kCols - 1);
+              final double gridH = cellSize * kRows + gap * (kRows - 1);
+              final double boardW = gridW + boardPad * 2;
+              final double frameW = max(boardW + 26.0, 324.0);
 
-            final double gridW = cellSize * kCols + gap * (kCols - 1);
-            final double gridH = cellSize * kRows + gap * (kRows - 1);
-            final double boardW = gridW + boardPad * 2;
-            final double frameW = max(boardW + 24.0, 314.0);
+              Widget tray = RepaintBoundary(
+                child: _buildBoardTray(
+                  cellSize: cellSize,
+                  gap: gap,
+                  boardPad: boardPad,
+                  gridW: gridW,
+                  gridH: gridH,
+                ),
+              );
+              if (_boardShakeStamp > 0) {
+                tray = TweenAnimationBuilder<double>(
+                  key: ValueKey<int>(_boardShakeStamp),
+                  tween: Tween<double>(begin: 0.0, end: 1.0),
+                  duration: const Duration(milliseconds: 240),
+                  builder: (BuildContext context, double t, Widget? child) {
+                    final double dx = sin(t * pi * 4) * (1.0 - t) * 4.0;
+                    return Transform.translate(
+                      offset: Offset(dx, 0),
+                      child: child,
+                    );
+                  },
+                  child: tray,
+                );
+              }
 
-            return Center(
-              child: Container(
-                width: frameW,
-                margin: const EdgeInsets.symmetric(vertical: 4),
-                decoration: BoxDecoration(
-                  gradient: const LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [Color(0xFFFBF6EE), Color(0xFFEFDFC8)],
+              return Center(
+                child: Container(
+                  width: frameW,
+                  margin: const EdgeInsets.symmetric(vertical: 4),
+                  decoration: BoxDecoration(
+                    gradient: const LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: <Color>[Color(0xFFFCF7EE), Color(0xFFF3E6D1)],
+                    ),
+                    borderRadius: BorderRadius.circular(22),
+                    border: Border.all(color: const Color(0xFFD2B28B), width: 2),
+                    boxShadow: <BoxShadow>[
+                      BoxShadow(
+                        color: Colors.black.withAlpha(135),
+                        blurRadius: 24,
+                        offset: const Offset(0, 8),
+                      ),
+                    ],
                   ),
-                  borderRadius: BorderRadius.circular(22),
-                  border:
-                      Border.all(color: const Color(0xFFD6B994), width: 2),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.black.withAlpha(120),
-                      blurRadius: 22,
-                      offset: const Offset(0, 8),
-                    ),
-                  ],
-                ),
-                child: Stack(
-                  children: [
-                    Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        _buildHeader(),
-                        _buildEvolutionStrip(activeFam),
-                        Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 3),
-                          child: _buildBoardTray(
-                            cellSize: cellSize,
-                            gap: gap,
-                            boardPad: boardPad,
-                            gridW: gridW,
-                            gridH: gridH,
+                  child: Stack(
+                    children: <Widget>[
+                      Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          _buildHeader(),
+                          if (_inDailyCup)
+                            KafeDailyCupLiveHud(
+                              controller: _cup,
+                              combo: _combo,
+                              comboRatio: _royal.comboRatio,
+                              onExitCup: _exitDailyCupEarly,
+                            )
+                          else if (showEvents)
+                            KafeRoyalLiveStrip(
+                              controller: _royal,
+                              level: _level,
+                              score: _score,
+                              combo: _combo,
+                              playerNick: _platform.nickname,
+                              onOpenLeaderboard: () {
+                                _openLeaderboardDialog();
+                              },
+                              onOpenDailyCup: _openDailyCupDialog,
+                              dailyCupSummary: _cup.liveStripSummary(
+                                _platform.nickname,
+                                _level,
+                              ),
+                              dailyCupUnlocked:
+                                  _level >= KafeDailyCupController.kUnlockLevel,
+                            ),
+                          if (showRecipe)
+                            _buildEvolutionStrip(activeFam)
+                          else
+                            Semantics(
+                              label: _statusMessage,
+                              child: const SizedBox(height: 4),
+                            ),
+                          Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 5),
+                            child: tray,
                           ),
+                          _buildBottomBar(),
+                        ],
+                      ),
+                      if (!_inDailyCup && _levelCleared)
+                        _buildVictoryOverlay()
+                      else if (!_inDailyCup && _royal.isServiceLocked)
+                        KafeServiceLockOverlay(
+                          winStreak: _royal.winStreak,
+                          gems: _gems,
+                          reason: _royal.serviceLockReason,
+                          onRescueWithGems: _rescueLockedServiceWithGems,
+                          onRestartLevel: _restartLockedServiceLevel,
                         ),
-                        _buildBottomBar(),
-                      ],
-                    ),
-                    if (_levelCleared) _buildVictoryOverlay(),
-                  ],
+                    ],
+                  ),
                 ),
-              ),
-            );
-          },
+              );
+            },
+          ),
         ),
       ),
     );
   }
-
   Widget _buildHeader() {
+    final int mult = KafeRoyalController.levelScoreMultiplier(_level);
+    final List<Color> svColors = _inDailyCup
+        ? const <Color>[Color(0xFF2563EB), Color(0xFF1E3A8A)]
+        : (mult == 3
+            ? const <Color>[Color(0xFFA855F7), Color(0xFF7E22CE)]
+            : (mult == 2
+                ? const <Color>[Color(0xFFEF4444), Color(0xFFB91C1C)]
+                : const <Color>[Color(0xFFF59E0B), Color(0xFFD97706)]));
+
+    final String badgeText = _inDailyCup
+        ? 'KUPA ${_cup.currentStage}/3'
+        : (mult > 1 ? 'SV $_level \u2022 ${mult}X' : 'SV $_level');
+    final int shownScore = _inDailyCup ? _cup.runBaseScore : _score;
+
     return Container(
-      height: 41,
-      padding: const EdgeInsets.symmetric(horizontal: 9),
+      height: 44,
+      padding: const EdgeInsets.symmetric(horizontal: 8),
       decoration: const BoxDecoration(
-        color: Color(0xFF4A2E1B),
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: <Color>[Color(0xFF4E2D16), Color(0xFF3A1F0D)],
+        ),
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
       child: Row(
-        children: [
+        children: <Widget>[
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
             decoration: BoxDecoration(
-              color: const Color(0xFFD97706),
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: svColors,
+              ),
               borderRadius: BorderRadius.circular(99),
             ),
             child: Text(
-              'SV $_level',
+              badgeText,
               style: const TextStyle(
                 color: Colors.white,
-                fontWeight: FontWeight.w800,
-                fontSize: 11.8,
+                fontWeight: FontWeight.w900,
+                fontSize: 11.2,
               ),
             ),
           ),
-          const SizedBox(width: 4),
+          const SizedBox(width: 5),
+          // Ust bar skor kesilmesini onleyen tam genislik sol hizali kapsul
+          Expanded(
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: Stack(
+                clipBehavior: Clip.none,
+                alignment: Alignment.centerRight,
+                children: <Widget>[
+                  Container(
+                    padding: EdgeInsets.fromLTRB(
+                      8,
+                      4,
+                      _combo >= 2 ? 26 : 10,
+                      4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF261307),
+                      borderRadius: BorderRadius.circular(99),
+                      border: Border.all(
+                        color: _inDailyCup
+                            ? const Color(0xFFFBBF24)
+                            : const Color(0xFF6B4226),
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        const Icon(
+                          Icons.star_rounded,
+                          size: 14,
+                          color: Color(0xFFFBBF24),
+                        ),
+                        const SizedBox(width: 3),
+                        Flexible(
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            alignment: Alignment.centerLeft,
+                            child: Text(
+                              '$shownScore',
+                              maxLines: 1,
+                              style: const TextStyle(
+                                color: Color(0xFFFFFBEB),
+                                fontWeight: FontWeight.w900,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (_combo >= 2)
+                    Positioned(
+                      right: -4,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          gradient: const LinearGradient(
+                            colors: <Color>[
+                              Color(0xFFFB7185),
+                              Color(0xFFE11D48),
+                            ],
+                          ),
+                          borderRadius: BorderRadius.circular(99),
+                          border: Border.all(
+                            color: const Color(0xFFFFE4E6),
+                            width: 1,
+                          ),
+                        ),
+                        child: Text(
+                          'x$_combo',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w900,
+                            fontSize: 10.5,
+                            height: 1.0,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(width: 5),
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
             decoration: BoxDecoration(
-              color: const Color(0xFF2E1B0F),
+              gradient: const LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: <Color>[Color(0xFF075985), Color(0xFF0C4A6E)],
+              ),
               borderRadius: BorderRadius.circular(99),
+              border: Border.all(color: const Color(0xFF0284C7)),
             ),
-            child: Text(
-              '★ $_score',
-              style: const TextStyle(
-                color: Color(0xFFFDE68A),
-                fontWeight: FontWeight.w700,
-                fontSize: 11.8,
-              ),
-            ),
-          ),
-          if (_combo > 1) ...[
-            const SizedBox(width: 4),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-              decoration: BoxDecoration(
-                color: const Color(0xFFE11D48),
-                borderRadius: BorderRadius.circular(99),
-              ),
-              child: Text(
-                'x$_combo',
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.w800,
-                  fontSize: 10.8,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                const KafeDiamondIcon(size: 13),
+                const SizedBox(width: 3),
+                Text(
+                  '$_gems',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.w900,
+                    fontSize: 11.5,
+                  ),
                 ),
-              ),
-            ),
-          ],
-          const Spacer(),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-            decoration: BoxDecoration(
-              color: const Color(0xFF0C4A6E),
-              borderRadius: BorderRadius.circular(99),
-            ),
-            child: Text(
-              '💎 $_gems',
-              style: const TextStyle(
-                color: Color(0xFF7DD3FC),
-                fontWeight: FontWeight.w800,
-                fontSize: 11.8,
-              ),
+              ],
             ),
           ),
           const SizedBox(width: 4),
           _headerIconBtn(
             icon: Icons.emoji_events_rounded,
-            bg: const Color(0xFFB45309),
-            tooltip: 'Liderlik Tablosu',
+            bg: const Color(0xFFC25E14),
+            tooltip: 'Podyum Liderlik Panosu',
             onTap: _openLeaderboardDialog,
           ),
-          const SizedBox(width: 4),
+          const SizedBox(width: 3),
           _headerIconBtn(
             icon: Icons.person_rounded,
-            bg: const Color(0xFF6D28D9),
-            tooltip: 'Profil & Cihaz Eşitleme',
+            bg: const Color(0xFF7C3AED),
+            tooltip: '\u0130lerlemeni Kaydet',
             onTap: _openProfileDialog,
           ),
-          const SizedBox(width: 4),
+          const SizedBox(width: 3),
           _headerIconBtn(
-            icon: _soundMuted
-                ? Icons.volume_off_rounded
-                : Icons.volume_up_rounded,
-            bg: _soundMuted
-                ? const Color(0xFF57534E)
-                : const Color(0xFF15803D),
-            tooltip: 'Ses',
-            onTap: () {
-              setState(() {
-                _soundMuted = !_soundMuted;
-                GorpSfx.muted = _soundMuted;
-              });
-              _persistLocalSnapshot();
-              if (!_soundMuted) GorpSfx.play('pickup');
-            },
+            icon: Icons.settings_rounded,
+            bg: const Color(0xFF0284C7),
+            tooltip: 'Ayarlar & Seviye Haritas\u0131',
+            onTap: _openRoyalSettingsDialog,
           ),
         ],
       ),
@@ -2023,112 +2936,63 @@ class _MergePopScreenState extends State<MergePopScreen> {
   }) {
     return Tooltip(
       message: tooltip,
-      child: GestureDetector(
-        onTap: onTap,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 4.5),
-          decoration: BoxDecoration(
-            color: bg,
-            borderRadius: BorderRadius.circular(99),
+      child: Material(
+        color: bg,
+        shape: const CircleBorder(),
+        elevation: 1.5,
+        child: InkWell(
+          customBorder: const CircleBorder(),
+          onTap: onTap,
+          child: SizedBox(
+            width: 27,
+            height: 27,
+            child: Icon(icon, size: 15.5, color: Colors.white),
           ),
-          child: Icon(icon, size: 14.5, color: Colors.white),
         ),
       ),
     );
   }
-
   Widget _buildEvolutionStrip(ItemFamily? fam) {
+    final ItemFamily active = fam ?? kFamilies.first;
     return Container(
-      width: double.infinity,
-      height: 52,
-      margin: const EdgeInsets.fromLTRB(9, 5, 9, 2),
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      margin: const EdgeInsets.fromLTRB(9, 7, 9, 2),
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 6),
       decoration: BoxDecoration(
-        color: const Color(0xFFF3E6D3),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFFD5B893)),
+        color: const Color(0xFFF9EFE0),
+        borderRadius: BorderRadius.circular(13),
+        border: Border.all(color: const Color(0xFFD6B58D), width: 1.2),
       ),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          SizedBox(
-            height: 23,
-            child: fam == null
-                ? const SizedBox.shrink()
-                : Center(
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          _chainChip(fam, 1, fam.stageNames[0], false),
-                          const Padding(
-                            padding: EdgeInsets.symmetric(horizontal: 3),
-                            child: Text(
-                              '➔',
-                              style: TextStyle(
-                                fontSize: 11,
-                                color: Color(0xFF78350F),
-                              ),
-                            ),
-                          ),
-                          _chainChip(fam, 2, fam.stageNames[1], false),
-                          const Padding(
-                            padding: EdgeInsets.symmetric(horizontal: 3),
-                            child: Text(
-                              '➔',
-                              style: TextStyle(
-                                fontSize: 11,
-                                color: Color(0xFF78350F),
-                              ),
-                            ),
-                          ),
-                          _chainChip(
-                            fam,
-                            3,
-                            '${fam.stageNames[2]} ★ (2x=💨)',
-                            true,
-                          ),
-                          const SizedBox(width: 6),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 6,
-                              vertical: 2,
-                            ),
-                            decoration: BoxDecoration(
-                              color: const Color(0xFF4A2E1B),
-                              borderRadius: BorderRadius.circular(8),
-                            ),
-                            child: Text(
-                              'Taş: $_remainingTiles',
-                              style: const TextStyle(
-                                fontSize: 10,
-                                fontWeight: FontWeight.w700,
-                                color: Color(0xFFFDE68A),
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
+      child: Row(
+        children: <Widget>[
+          Expanded(
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerLeft,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  _chainChip(active, 1, active.stageNames[0], false),
+                  const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 3),
+                    child: Text('\u2192', style: TextStyle(color: Color(0xFF9A7B5A), fontWeight: FontWeight.w800, fontSize: 12)),
                   ),
-          ),
-          const SizedBox(height: 2),
-          SizedBox(
-            height: 15,
-            child: Center(
-              child: Text(
-                _statusMessage,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: const TextStyle(
-                  fontSize: 10.8,
-                  fontWeight: FontWeight.w700,
-                  color: Color(0xFF5C3A21),
-                  height: 1.15,
-                ),
+                  _chainChip(active, 2, active.stageNames[1], false),
+                  const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 3),
+                    child: Text('\u2192', style: TextStyle(color: Color(0xFF9A7B5A), fontWeight: FontWeight.w800, fontSize: 12)),
+                  ),
+                  _chainChip(active, 3, active.stageNames[2], true),
+                ],
               ),
+            ),
+          ),
+          const SizedBox(width: 6),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
+            decoration: BoxDecoration(color: const Color(0xFF472914), borderRadius: BorderRadius.circular(99)),
+            child: Text(
+              'Ta\u015f: $_remainingTiles',
+              semanticsLabel: _statusMessage, style: const TextStyle(color: Color(0xFFFFFBEB), fontWeight: FontWeight.w800, fontSize: 10.5),
             ),
           ),
         ],
@@ -2138,32 +3002,26 @@ class _MergePopScreenState extends State<MergePopScreen> {
 
   Widget _chainChip(ItemFamily fam, int stage, String label, bool isFinal) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
       decoration: BoxDecoration(
-        color: isFinal ? fam.accent.withAlpha(28) : Colors.white.withAlpha(195),
-        borderRadius: BorderRadius.circular(8),
+        color: isFinal ? const Color(0xFFF6E2C3) : const Color(0xFFFFFDF9),
+        borderRadius: BorderRadius.circular(99),
         border: Border.all(
-          color: isFinal ? fam.accent : const Color(0xFFD6B994),
-          width: 1.2,
+          color: isFinal ? const Color(0xFFC28748) : const Color(0xFFE3CEB2),
+          width: isFinal ? 1.4 : 1.0,
         ),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
-        children: [
-          SizedBox(
-            width: 15,
-            height: 15,
-            child: CustomPaint(
-              painter: CafeIconPainter(familyId: fam.id, stage: stage),
-            ),
-          ),
+        children: <Widget>[
+          SizedBox(width: 15, height: 15, child: CustomPaint(painter: CafeIconPainter(familyId: fam.id, stage: stage))),
           const SizedBox(width: 4),
           Text(
-            label,
+            isFinal ? '$label \u2605' : label,
             style: TextStyle(
-              fontSize: 10.5,
-              fontWeight: isFinal ? FontWeight.w800 : FontWeight.w600,
-              color: const Color(0xFF3E2412),
+              fontSize: 10.8,
+              fontWeight: isFinal ? FontWeight.w900 : FontWeight.w700,
+              color: const Color(0xFF3E2210),
             ),
           ),
         ],
@@ -2179,12 +3037,11 @@ class _MergePopScreenState extends State<MergePopScreen> {
     required double gridH,
   }) {
     final double step = cellSize + gap;
-
-    final List<_TileRenderItem> renderItems = <_TileRenderItem>[];
+    final List<_TileRenderItem> boardItems = <_TileRenderItem>[];
     for (int idx = 0; idx < kTotalCells; idx++) {
       final BoardTile? t = _board[idx];
       if (t != null) {
-        renderItems.add(_TileRenderItem(
+        boardItems.add(_TileRenderItem(
           tile: t,
           left: (idx % kCols) * step,
           top: (idx ~/ kCols) * step,
@@ -2193,65 +3050,210 @@ class _MergePopScreenState extends State<MergePopScreen> {
         ));
       }
     }
+
+    _TileRenderItem? draggingItem;
     if (_dragTile != null && _dragCurrentIdx != null) {
-      renderItems.add(_TileRenderItem(
+      draggingItem = _TileRenderItem(
         tile: _dragTile!,
         left: (_dragCurrentIdx! % kCols) * step + _dragSubOffset.dx,
         top: (_dragCurrentIdx! ~/ kCols) * step + _dragSubOffset.dy,
         boardIdx: null,
         isDragging: true,
-      ));
+      );
+    }
+
+    final bool showTutorialAssist = _level <= 3;
+    final List<Offset> corridorPoints = <Offset>[];
+    int? lockedTargetIdx;
+
+    if (draggingItem != null && _dragCurrentIdx != null) {
+      final int cur = _dragCurrentIdx!;
+      final Offset dragCenter = Offset(
+        draggingItem.left + cellSize / 2,
+        draggingItem.top + cellSize / 2,
+      );
+      final Map<int, int> parents = _bfsEmptyCorridor(_board, cur);
+      final Map<int, int> matches =
+          _findReachableMatchesForTile(_board, cur, _dragTile!, parents);
+
+      if (_hoverMergeTargetIdx != null &&
+          _board[_hoverMergeTargetIdx!] != null) {
+        lockedTargetIdx = _hoverMergeTargetIdx!;
+      } else if (showTutorialAssist && matches.isNotEmpty) {
+        int bestLen = 999999;
+        double bestDist = 999999;
+        for (final MapEntry<int, int> entry in matches.entries) {
+          final List<int> p = _reconstructPath(parents, entry.value);
+          final double d =
+              (_cellCenter(entry.key, cellSize, gap) - dragCenter).distance;
+          if (p.length < bestLen || (p.length == bestLen && d < bestDist)) {
+            bestLen = p.length;
+            bestDist = d;
+            lockedTargetIdx = entry.key;
+          }
+        }
+      }
+
+      if (lockedTargetIdx != null) {
+        if (_dragTrail.length >= 2 && _dragOriginIdx != null) {
+          final List<int> cleanTrail = <int>[];
+          for (final int tIdx in _dragTrail) {
+            final int existingPos = cleanTrail.indexOf(tIdx);
+            if (existingPos >= 0) {
+              cleanTrail.removeRange(existingPos + 1, cleanTrail.length);
+            } else {
+              cleanTrail.add(tIdx);
+            }
+            if (tIdx == cur) break;
+          }
+          if (cleanTrail.isNotEmpty && cleanTrail.last == cur) {
+            cleanTrail.removeLast();
+          }
+          for (final int tIdx in cleanTrail) {
+            corridorPoints.add(_cellCenter(tIdx, cellSize, gap));
+          }
+        }
+        corridorPoints.add(dragCenter);
+        final int? approachIdx = matches[lockedTargetIdx];
+        if (approachIdx != null) {
+          final List<int> forward = _reconstructPath(parents, approachIdx);
+          for (int i = 1; i < forward.length; i++) {
+            corridorPoints.add(_cellCenter(forward[i], cellSize, gap));
+          }
+        }
+        corridorPoints.add(_cellCenter(lockedTargetIdx, cellSize, gap));
+      }
+    } else if (showTutorialAssist &&
+        _selectedIndex != null &&
+        _board[_selectedIndex!] != null) {
+      final int sel = _selectedIndex!;
+      final Map<int, int> parents = _bfsEmptyCorridor(_board, sel);
+      final Map<int, int> matches =
+          _findReachableMatchesForTile(_board, sel, _board[sel]!, parents);
+      if (matches.isNotEmpty) {
+        int bestLen = 999999;
+        for (final MapEntry<int, int> entry in matches.entries) {
+          final List<int> p = _reconstructPath(parents, entry.value);
+          if (p.length < bestLen) {
+            bestLen = p.length;
+            lockedTargetIdx = entry.key;
+          }
+        }
+        if (lockedTargetIdx != null) {
+          final List<int> pathCells =
+              _reconstructPath(parents, matches[lockedTargetIdx]!);
+          for (final int cIdx in pathCells) {
+            corridorPoints.add(_cellCenter(cIdx, cellSize, gap));
+          }
+          corridorPoints.add(_cellCenter(lockedTargetIdx, cellSize, gap));
+        }
+      }
+    } else if (_hintGuide != null) {
+      lockedTargetIdx = _hintGuide!.isMerge ? _hintGuide!.toIdx : null;
+      final List<int> seq = <int>[
+        _hintGuide!.fromIdx,
+        ..._hintGuide!.corridor,
+        _hintGuide!.toIdx,
+      ];
+      int? lastIdx;
+      for (final int cIdx in seq) {
+        if (cIdx != lastIdx) {
+          corridorPoints.add(_cellCenter(cIdx, cellSize, gap));
+          lastIdx = cIdx;
+        }
+      }
     }
 
     return Container(
-      padding: EdgeInsets.all(boardPad),
+      padding: const EdgeInsets.all(2.5),
       decoration: BoxDecoration(
-        color: const Color(0xFFC49768),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: const Color(0xFF8C5A32), width: 3),
-        boxShadow: [
-          BoxShadow(
-            color: const Color(0xFF5C3A21).withAlpha(70),
-            blurRadius: 10,
-            offset: const Offset(0, 4),
-          ),
+        gradient: const LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: <Color>[Color(0xFF8B572A), Color(0xFF6B3F1B)],
+        ),
+        borderRadius: BorderRadius.circular(21),
+        boxShadow: <BoxShadow>[
+          BoxShadow(color: const Color(0xFF3E220E).withAlpha(90), blurRadius: 12, offset: const Offset(0, 5)),
         ],
       ),
-      child: Listener(
-        behavior: HitTestBehavior.opaque,
-        onPointerDown: (e) => _onBoardPointerDown(e, cellSize, gap),
-        onPointerMove: (e) => _onBoardPointerMove(e, cellSize, gap),
-        onPointerUp: _onBoardPointerUp,
-        onPointerCancel: _onBoardPointerCancel,
-        child: SizedBox(
-          width: gridW,
-          height: gridH,
-          child: Stack(
-            clipBehavior: Clip.none,
-            children: [
-              for (int idx = 0; idx < kTotalCells; idx++)
-                Positioned(
-                  key: ValueKey<String>('slot_$idx'),
-                  left: (idx % kCols) * step,
-                  top: (idx ~/ kCols) * step,
-                  width: cellSize,
-                  height: cellSize,
-                  child: _buildSlotBackground(idx, cellSize),
-                ),
-              for (final _TileRenderItem item in renderItems)
-                Positioned(
-                  key: ValueKey<String>('tile_${item.tile.id}'),
-                  left: item.left,
-                  top: item.top,
-                  width: cellSize,
-                  height: cellSize,
-                  child: _buildUnifiedTileWidget(item, cellSize),
-                ),
-              for (final CollisionSpark sp in _collisionSparks)
-                _buildCollisionSparkOverlay(sp, cellSize, step),
-              for (final PopEffect fx in _popEffects)
-                _buildPopBurstOverlay(fx, cellSize, step),
-            ],
+      child: Container(
+        padding: EdgeInsets.all(boardPad),
+        decoration: BoxDecoration(
+          gradient: const LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: <Color>[Color(0xFFC48C55), Color(0xFFAF7842)],
+          ),
+          borderRadius: BorderRadius.circular(18.5),
+          border: Border.all(color: const Color(0xFFD9A673), width: 1.4),
+        ),
+        child: Listener(
+          behavior: HitTestBehavior.opaque,
+          onPointerDown: (e) => _onBoardPointerDown(e, cellSize, gap),
+          onPointerMove: (e) => _onBoardPointerMove(e, cellSize, gap),
+          onPointerUp: _onBoardPointerUp,
+          onPointerCancel: _onBoardPointerCancel,
+          child: SizedBox(
+            width: gridW,
+            height: gridH,
+            child: Stack(
+              clipBehavior: Clip.none,
+              children: <Widget>[
+                for (int idx = 0; idx < kTotalCells; idx++)
+                  Positioned(
+                    key: ValueKey<String>('slot_$idx'),
+                    left: (idx % kCols) * step,
+                    top: (idx ~/ kCols) * step,
+                    width: cellSize,
+                    height: cellSize,
+                    child: _buildSlotBackground(idx, cellSize),
+                  ),
+                for (final _TileRenderItem item in boardItems)
+                  Positioned(
+                    key: ValueKey<String>('tile_${item.tile.id}'),
+                    left: item.left,
+                    top: item.top,
+                    width: cellSize,
+                    height: cellSize,
+                    child: _buildUnifiedTileWidget(item, cellSize),
+                  ),
+                if (corridorPoints.length >= 2)
+                  Positioned(
+                    left: 0,
+                    top: 0,
+                    width: gridW,
+                    height: gridH,
+                    child: CorridorLightOverlay(
+                      points: corridorPoints,
+                      cellSize: cellSize,
+                      gridW: gridW,
+                      gridH: gridH,
+                    ),
+                  ),
+                if (lockedTargetIdx != null && _board[lockedTargetIdx] != null)
+                  Positioned(
+                    left: (lockedTargetIdx % kCols) * step,
+                    top: (lockedTargetIdx ~/ kCols) * step,
+                    width: cellSize,
+                    height: cellSize,
+                    child: TargetLockOverlay(size: cellSize),
+                  ),
+                if (draggingItem != null)
+                  Positioned(
+                    key: ValueKey<String>('drag_${draggingItem.tile.id}'),
+                    left: draggingItem.left,
+                    top: draggingItem.top,
+                    width: cellSize,
+                    height: cellSize,
+                    child: _buildUnifiedTileWidget(draggingItem, cellSize),
+                  ),
+                for (final CollisionSpark sp in _collisionSparks)
+                  _buildCollisionSparkOverlay(sp, cellSize, step),
+                for (final PopEffect fx in _popEffects)
+                  _buildPopBurstOverlay(fx, cellSize, step),
+              ],
+            ),
           ),
         ),
       ),
@@ -2260,15 +3262,19 @@ class _MergePopScreenState extends State<MergePopScreen> {
 
   Widget _buildUnifiedTileWidget(_TileRenderItem item, double cellSize) {
     if (item.isDragging) {
+      final double effectiveTilt = _dragTiltRad.abs() > 0.025 ? _dragTiltRad : -0.085;
       final Widget lifted = Transform.rotate(
-        angle: _dragTiltRad,
+        angle: effectiveTilt,
         child: Transform.scale(
-          scale: 1.04,
-          child: _buildTileCard(
-            item.tile,
-            cellSize,
-            isLifted: true,
-            highlightMerge: _hoverMergeTargetIdx != null,
+          scale: 1.07,
+          child: DragMotionArcs(
+            size: cellSize,
+            child: _buildTileCard(
+              item.tile,
+              cellSize,
+              isLifted: true,
+              highlightMerge: _hoverMergeTargetIdx != null,
+            ),
           ),
         ),
       );
@@ -2282,12 +3288,8 @@ class _MergePopScreenState extends State<MergePopScreen> {
         curve: Curves.easeOut,
         builder: (context, t, child) {
           final double wave = sin(t * pi) * (1.0 - t * 0.5);
-          final double sx = _dragBumpAxisX != 0
-              ? (1.0 - 0.11 * wave)
-              : (1.0 + 0.06 * wave);
-          final double sy = _dragBumpAxisY != 0
-              ? (1.0 - 0.11 * wave)
-              : (1.0 + 0.06 * wave);
+          final double sx = _dragBumpAxisX != 0 ? (1.0 - 0.11 * wave) : (1.0 + 0.06 * wave);
+          final double sy = _dragBumpAxisY != 0 ? (1.0 - 0.11 * wave) : (1.0 + 0.06 * wave);
           return Transform(
             alignment: Alignment.center,
             transform: Matrix4.diagonal3Values(sx, sy, 1.0),
@@ -2301,9 +3303,8 @@ class _MergePopScreenState extends State<MergePopScreen> {
     final int idx = item.boardIdx!;
     final bool isSelected = _selectedIndex == idx || _pendingIdx == idx;
     final bool isAimedTarget = _hoverMergeTargetIdx == idx;
-    final bool isReachableMatch = _reachableMatchApproach.containsKey(idx);
-    final bool isHintEnd = _hintGuide != null &&
-        (_hintGuide!.fromIdx == idx || _hintGuide!.toIdx == idx);
+    final bool isReachableMatch = (_level <= 3) && _reachableMatchApproach.containsKey(idx);
+    final bool isHintEnd = _hintGuide != null && (_hintGuide!.fromIdx == idx || _hintGuide!.toIdx == idx);
     final bool isBlockedFlash = _blockedFlashIdx == idx;
     final TileBump? bump = _tileBumps[idx];
 
@@ -2321,8 +3322,7 @@ class _MergePopScreenState extends State<MergePopScreen> {
         tween: Tween<double>(begin: 0.72, end: 1.0),
         duration: const Duration(milliseconds: 240),
         curve: Curves.easeOutBack,
-        builder: (context, sc, child) =>
-            Transform.scale(scale: sc, child: child),
+        builder: (context, sc, child) => Transform.scale(scale: sc, child: child),
         child: card,
       );
     }
@@ -2337,10 +3337,7 @@ class _MergePopScreenState extends State<MergePopScreen> {
       builder: (context, t, child) {
         final double damp = 1.0 - t;
         final double push = sin(t * pi * 2.0) * damp * 3.6;
-        return Transform.translate(
-          offset: Offset(bump.dx * push, bump.dy * push),
-          child: child,
-        );
+        return Transform.translate(offset: Offset(bump.dx * push, bump.dy * push), child: child);
       },
       child: card,
     );
@@ -2348,47 +3345,41 @@ class _MergePopScreenState extends State<MergePopScreen> {
 
   Widget _buildSlotBackground(int idx, double cellSize) {
     final bool inTrail = _dragTile != null && _dragTrail.contains(idx);
-    final bool isHintCorridor =
-        _hintGuide != null && _hintGuide!.corridor.contains(idx);
-    final bool isReachableSlot =
-        (_dragTile != null || _selectedIndex != null) &&
-            _reachableEmpty.contains(idx);
+    final bool isHintCorridor = _hintGuide != null && _hintGuide!.corridor.contains(idx);
+    final bool isReachableSlot = (_level <= 3) && (_dragTile != null || _selectedIndex != null) && _reachableEmpty.contains(idx);
 
-    Color bg = const Color(0xFFE3C6A2);
-    Color border = const Color(0xFFAE8254);
+    List<Color> slotGrad = const <Color>[Color(0xFF915D30), Color(0xFFA36D3E)];
+    Color rimColor = const Color(0xFF7B4C23);
 
     if (inTrail) {
-      bg = const Color(0xFFFDE68A);
-      border = const Color(0xFFD97706);
+      slotGrad = const <Color>[Color(0xFFB57D43), Color(0xFFC89155)];
+      rimColor = const Color(0xFFD99B4E);
     } else if (isHintCorridor) {
-      bg = const Color(0xFFD1FAE5);
-      border = const Color(0xFF10B981);
+      slotGrad = const <Color>[Color(0xFF9F713D), Color(0xFFB3834C)];
+      rimColor = const Color(0xFFD4A056);
     } else if (isReachableSlot) {
-      bg = const Color(0xFFEDE0CE);
-      border = const Color(0xFFC29565);
+      slotGrad = const <Color>[Color(0xFF986436), Color(0xFFAA7444)];
     }
 
     return Container(
       decoration: BoxDecoration(
-        color: bg,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: border, width: 1.5),
+        borderRadius: BorderRadius.circular(12.5),
+        color: const Color(0xFFCFA06D),
+        border: Border.all(color: rimColor, width: 1.2),
       ),
-      child: isHintCorridor && _board[idx] == null
-          ? Center(
-              child: Container(
-                width: cellSize * 0.2,
-                height: cellSize * 0.2,
-                decoration: const BoxDecoration(
-                  color: Color(0xFF10B981),
-                  shape: BoxShape.circle,
-                ),
-              ),
-            )
-          : null,
+      padding: const EdgeInsets.only(top: 2.2, left: 1.5, right: 1.5, bottom: 1.0),
+      child: Container(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(10.5),
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: slotGrad,
+          ),
+        ),
+      ),
     );
   }
-
   Widget _buildCollisionSparkOverlay(
     CollisionSpark sp,
     double cellSize,
@@ -2465,118 +3456,109 @@ class _MergePopScreenState extends State<MergePopScreen> {
   }) {
     final ItemFamily fam = kFamilies[tile.familyId % kFamilies.length];
     final bool isFinalStage = tile.stage == 3;
+    final bool isFrozen = !isLifted && _royal.isTileFrozen(tile.id);
+    final int? urgentSec = isFrozen ? null : _royal.urgentSecondsLeft(tile.id);
 
-    Color borderColor =
-        isFinalStage ? const Color(0xFFF59E0B) : fam.accent.withAlpha(155);
+    Color outerBorder = const Color(0xFF7A4E28);
+    Color innerBorder =
+        isFinalStage ? const Color(0xFFD69E4E) : const Color(0xFFD6BE9C);
 
     if (highlightBlocked) {
-      borderColor = const Color(0xFFDC2626);
+      outerBorder = const Color(0xFFDC2626);
+      innerBorder = const Color(0xFFFCA5A5);
+    } else if (isFrozen) {
+      outerBorder = const Color(0xFF0284C7);
+      innerBorder = const Color(0xFF7DD3FC);
     } else if (highlightMerge) {
-      borderColor = const Color(0xFF10B981);
+      outerBorder = const Color(0xFF16A34A);
+      innerBorder = const Color(0xFF86EFAC);
+    } else if (urgentSec != null) {
+      outerBorder = urgentSec <= 5
+          ? const Color(0xFFDC2626)
+          : const Color(0xFFEA580C);
+      innerBorder = const Color(0xFFFDBA74);
     } else if (isSelected) {
-      borderColor = const Color(0xFF0284C7);
+      outerBorder = const Color(0xFFD97706);
+      innerBorder = const Color(0xFFFCD34D);
     }
 
-    return Container(
-      margin: const EdgeInsets.all(2.0),
+    final List<Color> cardFill = highlightBlocked
+        ? const <Color>[Color(0xFFFEE2E2), Color(0xFFFECACA)]
+        : (isFrozen
+            ? const <Color>[Color(0xFFF0F9FF), Color(0xFFD8F0FC)]
+            : const <Color>[Color(0xFFFFFCF5), Color(0xFFF5E9D4)]);
+
+    return RepaintBoundary(
+      child: Container(
+      margin: const EdgeInsets.all(1.4),
       decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: highlightBlocked
-              ? [const Color(0xFFFEE2E2), const Color(0xFFFECACA)]
-              : [const Color(0xFFFFFDF9), fam.surface],
-        ),
-        borderRadius: BorderRadius.circular(11),
-        border: Border.all(color: borderColor, width: 2.0),
-        boxShadow: [
+        color: isFrozen ? const Color(0xFFBAE6FD) : const Color(0xFFE7D3B3),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: outerBorder, width: isLifted ? 2.1 : 1.7),
+        boxShadow: <BoxShadow>[
           BoxShadow(
             color: isLifted
-                ? Colors.black.withAlpha(95)
-                : (highlightMerge
-                    ? const Color(0xFF10B981).withAlpha(140)
-                    : (isSelected
-                        ? const Color(0xFF0284C7).withAlpha(115)
-                        : const Color(0xFF5C3A21).withAlpha(55))),
-            blurRadius: isLifted ? 10 : ((highlightMerge || isSelected) ? 6 : 3),
-            offset: Offset(0, isLifted ? 5 : 2),
+                ? const Color(0xFF2B1607).withAlpha(135)
+                : const Color(0xFF432510).withAlpha(80),
+            blurRadius: isLifted ? 12 : 3.5,
+            offset: Offset(0, isLifted ? 6 : 2.2),
           ),
         ],
       ),
-      child: Stack(
-        alignment: Alignment.center,
-        children: [
-          Positioned(
-            top: 3,
-            left: 5,
-            right: 5,
-            child: Container(
-              height: size * 0.13,
-              decoration: BoxDecoration(
-                color: Colors.white.withAlpha(155),
-                borderRadius: BorderRadius.circular(99),
+      padding: const EdgeInsets.all(2.2),
+      child: Container(
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: cardFill,
+          ),
+          borderRadius: BorderRadius.circular(9),
+          border: Border.all(color: innerBorder, width: 1.1),
+        ),
+        child: Stack(
+          alignment: Alignment.center,
+          children: <Widget>[
+            SizedBox(
+              width: size * 0.72,
+              height: size * 0.72,
+              child: CustomPaint(
+                painter: CafeIconPainter(familyId: fam.id, stage: tile.stage),
               ),
             ),
-          ),
-          Padding(
-            padding: EdgeInsets.only(bottom: size * 0.06),
-            child: SizedBox(
-              width: size * 0.66,
-              height: size * 0.66,
-              child: CustomPaint(
-                painter: CafeIconPainter(
-                  familyId: fam.id,
-                  stage: tile.stage,
+            if (isFinalStage)
+              const Positioned(
+                top: 2,
+                right: 3,
+                child: Text(
+                  '\u2605',
+                  style: TextStyle(
+                    fontSize: 8.5,
+                    fontWeight: FontWeight.w900,
+                    color: Color(0xFFD97706),
+                    height: 1.0,
+                  ),
                 ),
               ),
-            ),
-          ),
-          Positioned(
-            bottom: 3,
-            child: isFinalStage
-                ? Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 5, vertical: 0.5),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFF59E0B),
-                      borderRadius: BorderRadius.circular(99),
-                    ),
-                    child: const Text(
-                      '★',
-                      style: TextStyle(
-                        fontSize: 8.5,
-                        fontWeight: FontWeight.w900,
-                        color: Colors.white,
-                        height: 1.05,
-                      ),
-                    ),
-                  )
-                : Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: List.generate(tile.stage, (_) {
-                      return Container(
-                        width: 4.8,
-                        height: 4.8,
-                        margin: const EdgeInsets.symmetric(horizontal: 1.2),
-                        decoration: BoxDecoration(
-                          color: fam.accent,
-                          shape: BoxShape.circle,
-                        ),
-                      );
-                    }),
-                  ),
-          ),
-        ],
+            if (isFrozen) const KafeIceGlazeOverlay(),
+            if (urgentSec != null)
+              Positioned(
+                bottom: 1.5,
+                right: 2,
+                child: KafeUrgentBadge(seconds: urgentSec),
+              ),
+          ],
+        ),
       ),
+    ),
     );
   }
-
   Widget _buildPopBurstOverlay(PopEffect fx, double cellSize, double step) {
     final int col = fx.cellIndex % kCols;
     final int row = fx.cellIndex ~/ kCols;
     final double cx = col * step + cellSize / 2;
     final double cy = row * step + cellSize / 2;
-    final double boxSpan = fx.isBigPop ? cellSize * 4.6 : cellSize * 2.1;
+    final double boxSpan = fx.isBigPop ? cellSize * 4.8 : cellSize * 2.3;
 
     Offset secOffset = Offset.zero;
     if (fx.fromCellIndex != null) {
@@ -2594,20 +3576,19 @@ class _MergePopScreenState extends State<MergePopScreen> {
       child: IgnorePointer(
         child: TweenAnimationBuilder<double>(
           tween: Tween<double>(begin: 0.0, end: 1.0),
-          duration: Duration(milliseconds: fx.isBigPop ? 1040 : 400),
+          duration: Duration(milliseconds: fx.isBigPop ? 1080 : 440),
           curve: Curves.easeOutCubic,
           builder: (context, t, _) {
-            final double labelFade =
-                t < 0.68 ? 1.0 : ((1.0 - t) / 0.32).clamp(0.0, 1.0);
-            final int labelAlpha = (labelFade * 245).round().clamp(0, 255);
+            final double labelFade = t < 0.72 ? 1.0 : ((1.0 - t) / 0.28).clamp(0.0, 1.0);
+            final int labelAlpha = (labelFade * 250).round().clamp(0, 255);
 
             return Stack(
               alignment: Alignment.center,
-              children: [
+              children: <Widget>[
                 SizedBox(
                   width: boxSpan,
                   height: boxSpan,
-                  child: CustomPaint(
+                  child: RepaintBoundary(child: CustomPaint(
                     painter: DustSmokePopPainter(
                       progress: t,
                       cellSize: cellSize,
@@ -2617,31 +3598,45 @@ class _MergePopScreenState extends State<MergePopScreen> {
                       secondaryOffset: secOffset,
                       comboScale: fx.comboScale,
                     ),
-                  ),
+                  )),
                 ),
                 Transform.translate(
                   offset: Offset(
-                    secOffset.dx * 0.25,
-                    secOffset.dy * 0.25 -
-                        (fx.isBigPop ? cellSize * 0.92 : cellSize * 0.45) * t -
-                        (fx.isBigPop ? 8 : 2),
+                    secOffset.dx * 0.18,
+                    secOffset.dy * 0.15 - (fx.isBigPop ? cellSize * 1.15 : cellSize * 0.55) - (cellSize * 0.28 * t),
                   ),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 9,
-                      vertical: 3,
-                    ),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF3E2412).withAlpha(labelAlpha),
-                      borderRadius: BorderRadius.circular(99),
-                    ),
-                    child: Text(
-                      fx.label,
-                      style: TextStyle(
-                        color: const Color(0xFFFDE68A).withAlpha(labelAlpha),
-                        fontWeight: FontWeight.w900,
-                        fontSize: fx.isBigPop ? 12.2 : 10.2,
-                      ),
+                  child: Opacity(
+                    opacity: (labelAlpha / 255.0).clamp(0.0, 1.0),
+                    child: Stack(
+                      clipBehavior: Clip.none,
+                      children: <Widget>[
+                        Container(
+                          padding: EdgeInsets.symmetric(horizontal: fx.isBigPop ? 14 : 10, vertical: fx.isBigPop ? 5.5 : 3.5),
+                          decoration: BoxDecoration(
+                            gradient: const LinearGradient(
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              colors: <Color>[Color(0xFF563218), Color(0xFF3A1F0D)],
+                            ),
+                            borderRadius: BorderRadius.circular(99),
+                            border: Border.all(color: const Color(0xFFC88D4B), width: 1.4),
+                            boxShadow: <BoxShadow>[
+                              BoxShadow(color: Colors.black.withAlpha(90), blurRadius: 8, offset: const Offset(0, 3)),
+                            ],
+                          ),
+                          child: Text(
+                            fx.label,
+                            style: TextStyle(
+                              color: const Color(0xFFFFFBEB),
+                              fontWeight: FontWeight.w900,
+                              fontSize: fx.isBigPop ? 14.5 : 11.2,
+                              letterSpacing: 0.2,
+                            ),
+                          ),
+                        ),
+                        if (fx.isBigPop)
+                          const Positioned(top: -5, right: -3, child: KafeSparkleStar(size: 14)),
+                      ],
                     ),
                   ),
                 ),
@@ -2655,43 +3650,49 @@ class _MergePopScreenState extends State<MergePopScreen> {
 
   Widget _buildBottomBar() {
     return SizedBox(
-      height: 52,
+      height: 56,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(9, 3, 9, 8),
+        padding: const EdgeInsets.fromLTRB(9, 4, 9, 8),
         child: Row(
-          children: [
+          children: <Widget>[
             Expanded(
               child: _actionButton(
-                label: 'İpucu',
-                sub: 'Yol Göster',
-                color: const Color(0xFF0284C7),
+                label: '\u0130pucu',
+                sub: _inDailyCup ? '+4sn S\u00fcre' : 'Yol G\u00f6ster',
+                colors: const <Color>[Color(0xFF0EA5E9), Color(0xFF0284C7)],
                 onTap: _showHint,
               ),
             ),
-            const SizedBox(width: 5),
+            const SizedBox(width: 6),
             Expanded(
               child: _actionButton(
                 label: 'Geri Al',
-                sub: 'Ücretsiz',
-                color: const Color(0xFF57534E),
+                sub: _inDailyCup ? 'Kilitli \u{1F512}' : '\u00dccretsiz',
+                colors: _inDailyCup
+                    ? const <Color>[Color(0xFF334155), Color(0xFF1E293B)]
+                    : const <Color>[Color(0xFF4B4845), Color(0xFF353230)],
                 onTap: _undoLastMove,
               ),
             ),
-            const SizedBox(width: 5),
+            const SizedBox(width: 6),
             Expanded(
               child: _actionButton(
-                label: 'Karıştır',
-                sub: '3 💎',
-                color: const Color(0xFF7C3AED),
+                label: 'Kar\u0131\u015ft\u0131r',
+                sub: _inDailyCup ? '3 (+3H)' : '3',
+                showGem: true,
+                colors: const <Color>[Color(0xFF8B5CF6), Color(0xFF7C3AED)],
                 onTap: _shuffleBoard,
               ),
             ),
-            const SizedBox(width: 5),
+            const SizedBox(width: 6),
             Expanded(
               child: _actionButton(
-                label: 'Mıknatıs',
-                sub: '5 💎',
-                color: const Color(0xFFD97706),
+                label: 'M\u0131knat\u0131s',
+                sub: _inDailyCup ? 'Kilitli \u{1F512}' : '5',
+                showGem: !_inDailyCup,
+                colors: _inDailyCup
+                    ? const <Color>[Color(0xFF334155), Color(0xFF1E293B)]
+                    : const <Color>[Color(0xFFF59E0B), Color(0xFFEA580C)],
                 onTap: _useMagnet,
               ),
             ),
@@ -2700,41 +3701,45 @@ class _MergePopScreenState extends State<MergePopScreen> {
       ),
     );
   }
-
   Widget _actionButton({
     required String label,
     required String sub,
-    required Color color,
+    required List<Color> colors,
     required VoidCallback onTap,
+    bool showGem = false,
   }) {
-    return Material(
-      color: color,
-      borderRadius: BorderRadius.circular(11),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(11),
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 4.5, horizontal: 3),
+    return Container(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: colors),
+        borderRadius: BorderRadius.circular(13),
+        boxShadow: <BoxShadow>[
+          BoxShadow(color: colors.last.withAlpha(95), blurRadius: 4, offset: const Offset(0, 2)),
+        ],
+      ),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(13),
+          onTap: onTap,
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
-            children: [
+            children: <Widget>[
               Text(
                 label,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.w800,
-                  fontSize: 11.2,
-                  height: 1.1,
-                ),
+                maxLines: 1,
+                style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w900, fontSize: 12, height: 1.1),
               ),
-              Text(
-                sub,
-                style: TextStyle(
-                  color: Colors.white.withAlpha(220),
-                  fontWeight: FontWeight.w600,
-                  fontSize: 9.2,
-                  height: 1.1,
-                ),
+              const SizedBox(height: 1.5),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Text(
+                    sub,
+                    style: const TextStyle(color: Color(0xFFF8FAFC), fontWeight: FontWeight.w800, fontSize: 10.2, height: 1.1),
+                  ),
+                  if (showGem) ...<Widget>[const SizedBox(width: 3), const KafeDiamondIcon(size: 11)],
+                ],
               ),
             ],
           ),
@@ -2742,7 +3747,6 @@ class _MergePopScreenState extends State<MergePopScreen> {
       ),
     );
   }
-
   Widget _buildVictoryOverlay() {
     final int rank = _platform.lastKnownRank;
     final int nextLvl = _level + 1;
@@ -3344,11 +4348,8 @@ class _LeaderboardModalState extends State<_LeaderboardModal> {
   }
 
   Future<void> _loadRows() async {
-    setState(() {
-      _loading = true;
-    });
-    final List<LeaderboardRow> list =
-        await widget.platform.fetchLeaderboard(_mode);
+    setState(() => _loading = true);
+    final List<LeaderboardRow> list = await widget.platform.fetchLeaderboard(_mode);
     if (!mounted) return;
     setState(() {
       _rows = list;
@@ -3358,191 +4359,181 @@ class _LeaderboardModalState extends State<_LeaderboardModal> {
 
   @override
   Widget build(BuildContext context) {
+    final LeaderboardRow? first = _rows.isNotEmpty ? _rows[0] : null;
+    final LeaderboardRow? second = _rows.length > 1 ? _rows[1] : null;
+    final LeaderboardRow? third = _rows.length > 2 ? _rows[2] : null;
+    final List<LeaderboardRow> rest = _rows.length > 3 ? _rows.sublist(3) : <LeaderboardRow>[];
+
     return Dialog(
-      backgroundColor: const Color(0xFFFBF6EE),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(20),
-        side: const BorderSide(color: Color(0xFFD97706), width: 2.5),
-      ),
+      backgroundColor: Colors.transparent,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 18),
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 340, maxHeight: 490),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(14, 14, 14, 12),
+        constraints: const BoxConstraints(maxWidth: 348, maxHeight: 540),
+        child: Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            gradient: const LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: <Color>[Color(0xFF0369A1), Color(0xFF334155), Color(0xFF1E293B)],
+            ),
+            borderRadius: BorderRadius.circular(23),
+            border: Border.all(color: const Color(0xFFF59E0B), width: 3),
+          ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
-            children: [
-              Row(
-                children: [
-                  const Icon(
-                    Icons.emoji_events_rounded,
-                    color: Color(0xFFD97706),
-                    size: 22,
+            children: <Widget>[
+              Stack(
+                alignment: Alignment.center,
+                children: <Widget>[
+                  const Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: <Widget>[
+                      KafeTrophyBadge(size: 25),
+                      SizedBox(width: 7),
+                      Text('Liderlik Panosu', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w900, color: Color(0xFFFEF08A))),
+                    ],
                   ),
-                  const SizedBox(width: 7),
-                  const Expanded(
-                    child: Text(
-                      'GORP Kafe Liderlik',
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w900,
-                        color: Color(0xFF4A2E1B),
+                  Positioned(
+                    right: 0,
+                    child: GestureDetector(
+                      onTap: () => Navigator.of(context).pop(),
+                      child: Container(
+                        width: 28,
+                        height: 28,
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFDC2626),
+                          shape: BoxShape.circle,
+                          border: Border.all(color: const Color(0xFFFDE68A), width: 1.8),
+                        ),
+                        child: const Icon(Icons.close_rounded, size: 17, color: Colors.white),
                       ),
                     ),
                   ),
-                  IconButton(
-                    visualDensity: VisualDensity.compact,
-                    onPressed: () => Navigator.of(context).pop(),
-                    icon: const Icon(Icons.close_rounded, size: 20),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 6),
-              Row(
-                children: [
-                  Expanded(child: _tabButton('Tüm Zamanlar', 'alltime')),
-                  const SizedBox(width: 6),
-                  Expanded(child: _tabButton('Bugün', 'daily')),
                 ],
               ),
               const SizedBox(height: 8),
-              Expanded(
-                child: _loading
-                    ? const Center(
-                        child: CircularProgressIndicator(
-                          color: Color(0xFFD97706),
-                        ),
-                      )
-                    : _rows.isEmpty
-                        ? const Center(
-                            child: Padding(
-                              padding: EdgeInsets.all(16),
-                              child: Text(
-                                'Henüz kayıtlı skor yok.\nİlk birleştirmeleri yapıp #1 sıraya yerleş!',
-                                textAlign: TextAlign.center,
-                                style: TextStyle(
-                                  fontSize: 12.5,
-                                  fontWeight: FontWeight.w700,
-                                  color: Color(0xFF78350F),
-                                ),
-                              ),
-                            ),
-                          )
-                        : ListView.separated(
-                            itemCount: _rows.length,
-                            separatorBuilder: (context, index) =>
-                                const SizedBox(height: 5),
-                            itemBuilder: (context, i) {
-                              final LeaderboardRow r = _rows[i];
-                              final bool isMe = (widget.platform.playerId > 0 &&
-                                      r.playerId == widget.platform.playerId) ||
-                                  r.nickname.toLowerCase() ==
-                                      widget.platform.nickname.toLowerCase();
-                              final String medal = r.rank == 1
-                                  ? '🥇'
-                                  : (r.rank == 2
-                                      ? '🥈'
-                                      : (r.rank == 3 ? '🥉' : '#${r.rank}'));
-
-                              return Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                  vertical: 7,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: isMe
-                                      ? const Color(0xFFFEF3C7)
-                                      : Colors.white,
-                                  borderRadius: BorderRadius.circular(11),
-                                  border: Border.all(
-                                    color: isMe
-                                        ? const Color(0xFFD97706)
-                                        : const Color(0xFFE5D3B8),
-                                    width: isMe ? 1.8 : 1.0,
-                                  ),
-                                ),
-                                child: Row(
-                                  children: [
-                                    SizedBox(
-                                      width: 30,
-                                      child: Text(
-                                        medal,
-                                        style: const TextStyle(
-                                          fontWeight: FontWeight.w900,
-                                          fontSize: 13,
-                                          color: Color(0xFF4A2E1B),
-                                        ),
-                                      ),
-                                    ),
-                                    Expanded(
-                                      child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        children: [
-                                          Text(
-                                            r.nickname,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: const TextStyle(
-                                              fontWeight: FontWeight.w800,
-                                              fontSize: 12.5,
-                                              color: Color(0xFF3E2412),
-                                            ),
-                                          ),
-                                          Text(
-                                            r.stageLabel,
-                                            style: const TextStyle(
-                                              fontSize: 10.5,
-                                              fontWeight: FontWeight.w600,
-                                              color: Color(0xFF78350F),
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                    Text(
-                                      '★ ${r.score}',
-                                      style: const TextStyle(
-                                        fontWeight: FontWeight.w900,
-                                        fontSize: 12.8,
-                                        color: Color(0xFFB45309),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              );
-                            },
-                          ),
+              Row(
+                children: <Widget>[
+                  Expanded(child: _tabBtn('T\u00fcm Zamanlar', 'alltime', badge: KafeRoyalController.weeklyCountdownLabel())),
+                  const SizedBox(width: 6),
+                  Expanded(child: _tabBtn('Bug\u00fcn', 'daily')),
+                ],
               ),
               const SizedBox(height: 8),
               Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 3.5),
                 decoration: BoxDecoration(
-                  color: const Color(0xFF4A2E1B),
+                  color: const Color(0xFF0E7490),
+                  borderRadius: BorderRadius.circular(99),
+                  border: Border.all(color: const Color(0xFF67E8F9)),
+                ),
+                child: Text(
+                  _mode == 'daily' ? 'G\u00fcn\u00fcn Yar\u0131\u015f\u0131' : 'Haftal\u0131k & Genel Podyum',
+                  style: const TextStyle(color: Colors.white, fontSize: 11.5, fontWeight: FontWeight.w900),
+                ),
+              ),
+              const SizedBox(height: 8),
+              if (_loading)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 40),
+                  child: CircularProgressIndicator(color: Color(0xFFFBBF24)),
+                )
+              else if (_rows.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.all(20),
+                  child: Text(
+                    'Hen\u00fcz kay\u0131tl\u0131 skor yok.\n\u0130lk birle\u015ftirmeleri yap\u0131p #1 podyumuna yerle\u015f!',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: Color(0xFFFEF3C7), fontSize: 12.5, fontWeight: FontWeight.w800),
+                  ),
+                )
+              else ...<Widget>[
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: <Widget>[
+                    Expanded(
+                      child: _podiumCard(row: second, rank: 2, height: 118, bg: const Color(0xFFBAE6FD), border: const Color(0xFF22C55E), chest: const Color(0xFF3B82F6)),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: _podiumCard(row: first, rank: 1, height: 136, bg: const Color(0xFFFACC15), border: const Color(0xFFF59E0B), chest: const Color(0xFFD97706)),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: _podiumCard(row: third, rank: 3, height: 112, bg: const Color(0xFFEA580C), border: const Color(0xFFFDBA74), chest: const Color(0xFF9333EA)),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                if (rest.isNotEmpty)
+                  Flexible(
+                    child: ListView.separated(
+                      shrinkWrap: true,
+                      itemCount: rest.length,
+                      separatorBuilder: (BuildContext context, int index) => const SizedBox(height: 5),
+                      itemBuilder: (BuildContext context, int i) {
+                        final LeaderboardRow r = rest[i];
+                        final bool isMe = (widget.platform.playerId > 0 && r.playerId == widget.platform.playerId) ||
+                            r.nickname.toLowerCase() == widget.platform.nickname.toLowerCase();
+                        return Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                          decoration: BoxDecoration(
+                            color: isMe ? const Color(0xFFFEF08A) : const Color(0xFFF5EBDC),
+                            borderRadius: BorderRadius.circular(11),
+                            border: Border.all(
+                              color: isMe ? const Color(0xFFD97706) : const Color(0xFFD6C3A5),
+                              width: isMe ? 1.8 : 1.0,
+                            ),
+                          ),
+                          child: Row(
+                            children: <Widget>[
+                              SizedBox(
+                                width: 26,
+                                child: Text('${r.rank}', style: const TextStyle(color: Color(0xFF3E2210), fontWeight: FontWeight.w900, fontSize: 13)),
+                              ),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: <Widget>[
+                                    Text(r.nickname, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Color(0xFF1E293B), fontWeight: FontWeight.w900, fontSize: 12.2)),
+                                    Text(r.stageLabel, style: const TextStyle(color: Color(0xFF78350F), fontWeight: FontWeight.w700, fontSize: 10)),
+                                  ],
+                                ),
+                              ),
+                              Column(
+                                crossAxisAlignment: CrossAxisAlignment.end,
+                                children: <Widget>[
+                                  const Text('Puan', style: TextStyle(color: Color(0xFF64748B), fontSize: 9, fontWeight: FontWeight.w800)),
+                                  Text('${r.score}', style: const TextStyle(color: Color(0xFF0F172A), fontWeight: FontWeight.w900, fontSize: 12.5)),
+                                ],
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+              ],
+              const SizedBox(height: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF0F172A),
                   borderRadius: BorderRadius.circular(11),
+                  border: Border.all(color: const Color(0xFF38BDF8)),
                 ),
                 child: Row(
-                  children: [
+                  children: <Widget>[
                     Expanded(
                       child: Text(
-                        '${widget.platform.nickname} • SV ${widget.currentLevel}',
+                        '${widget.platform.nickname} \u2022 SV ${widget.currentLevel}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontWeight: FontWeight.w800,
-                          fontSize: 11.8,
-                        ),
+                        style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w900, fontSize: 11.8),
                       ),
                     ),
-                    Text(
-                      '★ ${widget.currentScore}',
-                      style: const TextStyle(
-                        color: Color(0xFFFDE68A),
-                        fontWeight: FontWeight.w900,
-                        fontSize: 12.5,
-                      ),
-                    ),
+                    Text('\u2605 ${widget.currentScore}', style: const TextStyle(color: Color(0xFFFDE047), fontWeight: FontWeight.w900, fontSize: 12.5)),
                   ],
                 ),
               ),
@@ -3553,34 +4544,64 @@ class _LeaderboardModalState extends State<_LeaderboardModal> {
     );
   }
 
-  Widget _tabButton(String title, String key) {
+  Widget _podiumCard({
+    required LeaderboardRow? row,
+    required int rank,
+    required double height,
+    required Color bg,
+    required Color border,
+    required Color chest,
+  }) {
+    final Color txtCol = rank != 3 ? const Color(0xFF1E293B) : Colors.white;
+    return Container(
+      height: height,
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 6),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(13),
+        border: Border.all(color: border, width: 2.2),
+      ),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: <Widget>[
+          Text(row?.nickname ?? '-', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: txtCol, fontWeight: FontWeight.w900, fontSize: 11.2)),
+          KafeChestBoxIcon(size: rank == 1 ? 36 : 28, primary: chest, unlocked: true),
+          Text(row != null ? 'Puan: ${row.score}' : '-', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: txtCol, fontWeight: FontWeight.w900, fontSize: 10)),
+          KafeMedalBadge(rank: rank),
+        ],
+      ),
+    );
+  }
+
+  Widget _tabBtn(String title, String key, {String? badge}) {
     final bool active = _mode == key;
     return GestureDetector(
       onTap: () {
         if (_mode != key) {
-          setState(() {
-            _mode = key;
-          });
+          setState(() => _mode = key);
           _loadRows();
         }
       },
       child: Container(
         padding: const EdgeInsets.symmetric(vertical: 7),
         decoration: BoxDecoration(
-          color: active ? const Color(0xFFD97706) : const Color(0xFFF3E6D3),
+          color: active ? const Color(0xFFF59E0B) : const Color(0xFF475569),
           borderRadius: BorderRadius.circular(10),
-          border: Border.all(
-            color: active ? const Color(0xFFB45309) : const Color(0xFFD5B893),
-          ),
+          border: Border.all(color: active ? const Color(0xFFFEF08A) : const Color(0xFF64748B)),
         ),
-        alignment: Alignment.center,
-        child: Text(
-          title,
-          style: TextStyle(
-            fontSize: 12,
-            fontWeight: FontWeight.w800,
-            color: active ? Colors.white : const Color(0xFF5C3A21),
-          ),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: <Widget>[
+            Text(title, style: TextStyle(color: active ? const Color(0xFF1E293B) : Colors.white, fontSize: 11.5, fontWeight: FontWeight.w900)),
+            if (badge != null) ...<Widget>[
+              const SizedBox(width: 4),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                decoration: BoxDecoration(color: const Color(0xFF991B1B), borderRadius: BorderRadius.circular(99)),
+                child: Text(badge, style: const TextStyle(color: Colors.white, fontSize: 8.8, fontWeight: FontWeight.w900)),
+              ),
+            ],
+          ],
         ),
       ),
     );
